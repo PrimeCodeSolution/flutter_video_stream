@@ -202,6 +202,35 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets(
+      'default error announces a short message and retains diagnostic details',
+      (tester) async {
+    const diagnostic = 'CoreMediaErrorDomain -12938, HTTP 404: File Not Found';
+    final key = GlobalKey<VideoStreamPlayerState>();
+    platform.initializeAutomatically = false;
+    await tester.pumpWidget(_player(key));
+    await _pumpUntil(tester, () => platform.sources.length == 1);
+    platform.fail(1, diagnostic);
+    await tester.pump();
+
+    final error = key.currentState!.playback.value.error as PlatformException;
+    expect(error.message, diagnostic);
+    expect(
+        tester
+            .getSemantics(find.bySemanticsLabel("Couldn't load the video"))
+            .flagsCollection
+            .isLiveRegion,
+        isTrue);
+    expect(
+        find.bySemanticsLabel(
+            RegExp('CoreMediaErrorDomain|HTTP 404|PlatformException')),
+        findsNothing);
+    final button =
+        tester.getSemantics(find.widgetWithText(TextButton, 'Retry video'));
+    expect(button.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('event failure exposes Retry and Play semantics actions',
       (tester) async {
     final semantics = tester.ensureSemantics();
@@ -221,7 +250,7 @@ void main() {
     expect(find.text('Pause video'), findsNothing);
     expect(
         find.ancestor(
-          of: find.text('Error: Event failed'),
+          of: find.text("Couldn't load the video"),
           matching: find.byWidgetPredicate(
             (widget) =>
                 widget is Semantics && widget.properties.liveRegion == true,
@@ -434,7 +463,7 @@ void main() {
     platform.fail(2, 'Still unavailable');
     await tester.pump();
     await tester.pump();
-    expect(announced(RegExp('Still unavailable')), isTrue);
+    expect(announced("Couldn't load the video"), isTrue);
     expect(focused('Retry video'), isTrue);
 
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);

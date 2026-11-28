@@ -492,7 +492,9 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   const Icon(Icons.error, color: Colors.red),
-                  Semantics(liveRegion: true, child: Text('Error: $error')),
+                  Semantics(
+                      liveRegion: true,
+                      child: const Text("Couldn't load the video")),
                   TextButton(
                     focusNode: _actionFocus,
                     onPressed: _retryFromDefaultButton,
