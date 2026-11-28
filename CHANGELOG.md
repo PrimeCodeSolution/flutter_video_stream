@@ -1,18 +1,9 @@
-## Unreleased
+## 0.2.0
 
-- Added `VideoStreamConfig.singlePlayerMode` for feeds that pause the previous
-  video when another starts playing. Other cards can continue preloading.
-
-- Added player-scoped retry, observable playback state, and an optional custom
-  error builder with access to the same retry action as the default UI.
-- Added a keyboard-accessible **Retry video** button. A successful retry loads
-  the video and leaves playback to the app or the user. The default controls
-  announce recovery and preserve keyboard focus through success or failure.
-- Fixed first-play errors on web so the player offers recovery and only shows
-  Pause after playback advances.
-- Retired failed controllers by instance so releasing an older player cannot
-  evict its replacement. Mounted players have independent playback even when
-  they use the same URL and request headers.
+- **Breaking** — Change `pool.release(url)` to `pool.release(controller)`. Pass the instance from `acquire`. Same-URL players now have independent controllers.
+- **Breaking** — Overrides of `VideoStreamPlayer.createState()` must return `VideoStreamPlayerState` or a subtype.
+- Added playback state and accessible retry. Retry reloads the video without autoplay.
+- Added opt-in `singlePlayerMode`. Starting a video pauses the previous one while other cards preload.
 
 ## 0.1.0
 
