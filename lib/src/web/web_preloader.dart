@@ -60,9 +60,13 @@ class WebPreloader {
   }
 
   /// Get a pre-warmed controller if available
-  VideoPlayerController? getWarmedController(String url) {
+  VideoPlayerController? getWarmedController(String url,
+      {Map<String, String>? headers}) {
     final warm = _warmControllers[url];
-    if (warm != null && warm.isReady) {
+    if (warm != null &&
+        warm.isReady &&
+        mapEquals(
+            warm.controller.httpHeaders, headers ?? const <String, String>{})) {
       debugPrint('WebPreloader: Using warmed controller for $url');
       // Remove from warm pool - it's now being used
       _warmControllers.remove(url);
@@ -73,21 +77,22 @@ class WebPreloader {
 
   Future<void> _initializeController(
       String url, Map<String, String>? headers) async {
+    final controller = VideoPlayerController.networkUrl(
+      Uri.parse(url),
+      httpHeaders: headers ?? {},
+    );
+
+    final warm = _WarmController(
+      url: url,
+      controller: controller,
+      createdAt: DateTime.now(),
+    );
+
+    _warmControllers[url] = warm;
+
     try {
-      final controller = VideoPlayerController.networkUrl(
-        Uri.parse(url),
-        httpHeaders: headers ?? {},
-      );
-
-      final warm = _WarmController(
-        url: url,
-        controller: controller,
-        createdAt: DateTime.now(),
-      );
-
-      _warmControllers[url] = warm;
-
       await controller.initialize();
+      if (!identical(_warmControllers[url], warm)) return;
       warm.isReady = true;
 
       debugPrint('WebPreloader: Warmed up $url');
@@ -96,7 +101,10 @@ class WebPreloader {
       _evictIfNeeded();
     } catch (e) {
       debugPrint('WebPreloader: Failed to warm $url: $e');
-      _warmControllers.remove(url);
+      if (identical(_warmControllers[url], warm)) {
+        _warmControllers.remove(url);
+        unawaited(controller.dispose());
+      }
     }
   }
 

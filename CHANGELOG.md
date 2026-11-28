@@ -1,3 +1,14 @@
+## Unreleased
+
+- Added player-scoped retry, observable playback state, and an optional custom
+  error builder with access to the same retry action as the default UI.
+- Added a keyboard-accessible **Retry video** button. A successful retry loads
+  the video and leaves playback to the app or the user.
+- Fixed first-play errors on web so the player offers recovery and only shows
+  Pause after playback advances.
+- Retired failed controllers by instance so releasing an older player cannot
+  evict its replacement.
+
 ## 0.1.0
 
 - Initial release

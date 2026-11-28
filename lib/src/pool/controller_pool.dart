@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:video_player/video_player.dart';
 import '../video_stream.dart';
@@ -24,163 +25,178 @@ class ControllerPool {
   /// Maximum number of controllers to keep in the pool.
   final int maxSize;
 
-  final List<_PooledController> _pool = [];
-  final Map<String, _PooledController> _activeControllers = {};
+  final _controllers = Map<VideoPlayerController, _PooledController>.identity();
+  final _available = <_SourceKey, _PooledController>{};
+  final _pending = <_SourceKey, Future<_PooledController>>{};
+  bool _disposed = false;
 
   /// Creates a controller pool with the specified maximum size.
   ControllerPool({this.maxSize = 3});
 
   Future<VideoPlayerController> acquire(String url,
       {Map<String, String>? headers}) async {
-    // Check if already active
-    if (_activeControllers.containsKey(url)) {
-      final pooled = _activeControllers[url]!;
-      pooled.refCount++;
-      // If was just released but not collected, mark active
-      pooled.lastReleased = null;
-      return pooled.controller;
-    }
+    final requestHeaders = Map<String, String>.unmodifiable(headers ?? {});
+    final headerNames = requestHeaders.keys.toList()..sort();
+    final key = (
+      url,
+      jsonEncode({
+        for (final name in headerNames) name: requestHeaders[name],
+      })
+    );
 
-    // On web, check if we have a pre-warmed controller ready
-    if (kIsWeb) {
-      final warmedController =
-          VideoStream.instance.webPreloader?.getWarmedController(url);
-      if (warmedController != null) {
-        debugPrint('ControllerPool: Using pre-warmed controller for $url');
-        final pooled = _PooledController(
-          url: url,
-          controller: warmedController,
-          createdAt: DateTime.now(),
+    while (!_disposed) {
+      var entry = _available[key];
+      if (entry == null) {
+        final pending = _pending.putIfAbsent(
+          key,
+          () => _createEntry(key, requestHeaders),
         );
-        _activeControllers[url] = pooled;
-        _pool.add(pooled);
-        _evictIfNeeded();
-        return warmedController;
+        try {
+          entry = await pending;
+        } finally {
+          if (identical(_pending[key], pending)) _pending.remove(key);
+        }
+      }
+
+      if (!identical(_available[key], entry)) continue;
+      if (!_isHealthy(entry.controller)) {
+        retire(entry.controller);
+        continue;
+      }
+      entry.refCount++;
+      entry.lastReleased = null;
+      _evictIfNeeded();
+      return entry.controller;
+    }
+    throw StateError('The controller pool has been disposed.');
+  }
+
+  Future<_PooledController> _createEntry(
+      _SourceKey key, Map<String, String> headers) async {
+    final url = key.$1;
+    VideoPlayerController? controller;
+    // On web, check if we have a pre-warmed controller ready.
+    if (kIsWeb) {
+      final warmed = VideoStream.instance.webPreloader?.getWarmedController(
+        url,
+        headers: headers,
+      );
+      if (warmed != null) {
+        if (_isHealthy(warmed)) {
+          controller = warmed;
+        } else {
+          unawaited(warmed.dispose());
+        }
       }
     }
 
-    // Create new controller
-    // First check if we have a complete cache file
-    final cacheUrl = await VideoStream.instance.cacheManager
-        .getCacheUrl(url, headers: headers);
-
-    // Determine the URL to use:
-    // 1. If cacheUrl is a file path (different from url), use it directly
-    // 2. If proxy is running, use proxy URL for streaming with cache
-    // 3. Otherwise use original URL
-    String playbackUrl;
-    if (cacheUrl != url) {
-      // Have cached file, use it directly
-      playbackUrl = cacheUrl;
-    } else if (VideoStream.isProxyRunning) {
-      // Use proxy for play-while-download
-      playbackUrl = VideoStream.getProxyUrl(url);
-    } else {
-      // Direct streaming
-      playbackUrl = url;
+    controller ??= await _initializeController(url, headers);
+    if (_disposed) {
+      unawaited(controller.dispose());
+      throw StateError('The controller pool has been disposed.');
     }
 
-    // We need to support platform specific controller creation or just standard
-    final controller = VideoPlayerController.networkUrl(
-      Uri.parse(playbackUrl),
-      httpHeaders: headers ?? {},
-    );
-
-    // Initialize is usually called by the user widget, but we can do it here to "warm up"
-    // However, VideoStreamPlayer will call initialize.
-    // But if we want instant playback, we might want to initialize here.
-    // The prompt says "Abstract away complexity... instant playback".
-    try {
-      await controller.initialize();
-    } catch (e) {
-      // Clean up failed controller and rethrow
-      controller.dispose();
-      debugPrint('ControllerPool: Failed to initialize controller for $url: $e');
-      rethrow;
-    }
-
-    final pooled = _PooledController(
-      url: url,
-      controller: controller,
-      createdAt: DateTime.now(),
-    );
-
-    _activeControllers[url] = pooled;
-    _pool.add(pooled);
-
-    // Evict if over limit
-    _evictIfNeeded();
-
-    return controller;
+    final entry = _PooledController(key, controller);
+    _available[key] = entry;
+    _controllers[controller] = entry;
+    return entry;
   }
 
-  void release(String url) {
-    final pooled = _activeControllers[url];
-    if (pooled == null) return;
+  Future<VideoPlayerController> _initializeController(
+      String url, Map<String, String> headers) async {
+    // Prefer a complete cache file, then the streaming proxy, then the origin.
+    final cacheUrl = await VideoStream.instance.cacheManager
+        .getCacheUrl(url, headers: headers);
+    if (_disposed) throw StateError('The controller pool has been disposed.');
 
-    pooled.refCount--;
+    final playbackUrl =
+        cacheUrl != url ? cacheUrl : VideoStream.getProxyUrl(url);
+    final controller = VideoPlayerController.networkUrl(
+      Uri.parse(playbackUrl),
+      httpHeaders: headers,
+    );
 
-    // Don't dispose immediately - keep warm for quick re-access
-    if (pooled.refCount <= 0) {
-      pooled.lastReleased = DateTime.now();
+    try {
+      await controller.initialize();
+      if (!_isHealthy(controller)) {
+        throw StateError(controller.value.errorDescription ??
+            'Video controller did not initialize.');
+      }
+      return controller;
+    } catch (_) {
+      unawaited(controller.dispose());
+      rethrow;
     }
+  }
+
+  bool _isHealthy(VideoPlayerController controller) =>
+      controller.value.isInitialized && !controller.value.hasError;
+
+  /// Prevent new acquisitions of this instance while existing holders release it.
+  void retire(VideoPlayerController controller) {
+    final entry = _controllers[controller];
+    if (entry == null) return;
+
+    if (identical(_available[entry.key], entry)) _available.remove(entry.key);
+    if (entry.refCount == 0) _disposeEntry(entry);
+  }
+
+  /// Releases the exact instance returned by [acquire].
+  void release(VideoPlayerController controller) {
+    final entry = _controllers[controller];
+    if (entry == null || entry.refCount == 0) return;
+
+    entry.refCount--;
+    if (entry.refCount != 0) return;
+
+    if (!identical(_available[entry.key], entry) || !_isHealthy(controller)) {
+      retire(controller);
+      return;
+    }
+
+    // Keep healthy released controllers warm for quick re-acquisition.
+    entry.lastReleased = DateTime.now();
+    _evictIfNeeded();
+  }
+
+  void _disposeEntry(_PooledController entry) {
+    _controllers.remove(entry.controller);
+    if (identical(_available[entry.key], entry)) _available.remove(entry.key);
+    unawaited(entry.controller.dispose());
   }
 
   void _evictIfNeeded() {
-    if (_pool.length <= maxSize) return;
+    if (_available.length <= maxSize) return;
 
-    // Sort by priority to remove (least valuable first):
-    // 1. Released controllers (refCount <= 0) - oldest released first
-    // 2. Active controllers - oldest created first (only if forced)
-    final candidates = List<_PooledController>.from(_pool);
-    candidates.sort((a, b) {
-      // Active ones come last (so they are removed last)
-      if (a.refCount > 0 && b.refCount <= 0) return 1;
-      if (a.refCount <= 0 && b.refCount > 0) return -1;
-
-      // If both released, remove oldest released
-      if (a.refCount <= 0 && b.refCount <= 0) {
-        return (a.lastReleased ?? a.createdAt)
-            .compareTo(b.lastReleased ?? b.createdAt);
-      }
-
-      // If both active, remove oldest created (if forced)
-      return a.createdAt.compareTo(b.createdAt);
-    });
-
-    // Remove candidates until under limit
-    for (final candidate in candidates) {
-      if (_pool.length <= maxSize) break;
-      if (candidate.refCount > 0) break; // Don't remove active controllers
-
-      candidate.controller.dispose();
-      _pool.remove(candidate);
-      _activeControllers.remove(candidate.url);
+    // Evict the least recently released controllers. Holders keep their leases.
+    final candidates = _available.values
+        .where((entry) => entry.lastReleased != null)
+        .toList()
+      ..sort((a, b) => a.lastReleased!.compareTo(b.lastReleased!));
+    for (final entry in candidates) {
+      if (_available.length <= maxSize) break;
+      _disposeEntry(entry);
     }
   }
 
   void dispose() {
-    for (final pooled in _pool) {
-      pooled.controller.dispose();
+    _disposed = true;
+    for (final entry in _controllers.values.toList()) {
+      _disposeEntry(entry);
     }
-    _pool.clear();
-    _activeControllers.clear();
   }
 
   /// Dispose all controllers (alias for dispose)
   void disposeAll() => dispose();
 }
 
-class _PooledController {
-  final String url;
-  final VideoPlayerController controller;
-  final DateTime createdAt;
-  DateTime? lastReleased;
-  int refCount = 1;
+typedef _SourceKey = (String, String);
 
-  _PooledController({
-    required this.url,
-    required this.controller,
-    required this.createdAt,
-  });
+class _PooledController {
+  _PooledController(this.key, this.controller);
+
+  final _SourceKey key;
+  final VideoPlayerController controller;
+  DateTime? lastReleased;
+  int refCount = 0;
 }

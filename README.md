@@ -151,6 +151,94 @@ controller.toggleMute();
 controller.seekTo(Duration(seconds: 30));
 ```
 
+### Recovering From Playback Errors
+
+Omit the error builders to get the default **Retry video** button. Retry loads
+a usable controller and shows **Play video** once it is ready. On web, that
+button supplies a fresh user gesture for the browser.
+
+```dart
+VideoStreamPlayer(
+  url: videoUrl,
+  autoPlay: true,
+)
+```
+
+Use a `GlobalKey<VideoStreamPlayerState>` for external controls. This example
+renders the error and decides when to retry and when to play.
+
+```dart
+class RetryPlayer extends StatefulWidget {
+  const RetryPlayer({super.key, required this.url});
+
+  final String url;
+
+  @override
+  State<RetryPlayer> createState() => _RetryPlayerState();
+}
+
+class _RetryPlayerState extends State<RetryPlayer> {
+  final _key = GlobalKey<VideoStreamPlayerState>();
+  VideoStreamPlayerState? _player;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() => _player = _key.currentState);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    children: [
+      Expanded(
+        child: VideoStreamPlayer(
+          key: _key,
+          url: widget.url,
+          autoPlay: false,
+          showPlaybackControls: false,
+          errorBuilder: (_, __) => const SizedBox.shrink(),
+        ),
+      ),
+      if (_player case final player?)
+        ValueListenableBuilder<VideoStreamPlaybackState>(
+          valueListenable: player.playback,
+          builder: (context, state, _) => switch (state.status) {
+            VideoStreamPlaybackStatus.loading => const Text('Loading video'),
+            VideoStreamPlaybackStatus.recovering => const Text('Retrying video'),
+            VideoStreamPlaybackStatus.ready => TextButton(
+              onPressed: () => player.play(userInitiated: true),
+              child: const Text('Play'),
+            ),
+            VideoStreamPlaybackStatus.playing => TextButton(
+              onPressed: player.pause,
+              child: const Text('Pause'),
+            ),
+            VideoStreamPlaybackStatus.failed => Column(
+              children: [
+                Semantics(liveRegion: true, child: Text('${state.error}')),
+                TextButton(onPressed: player.retry, child: const Text('Retry')),
+              ],
+            ),
+          },
+        ),
+    ],
+  );
+}
+```
+
+For custom error UI inside the player, use
+`retryErrorBuilder: (context, error, retry) => ...`. The existing
+`errorBuilder` still works. If you supply both, the player uses
+`retryErrorBuilder`.
+
+Concurrent calls share one retry future. `VideoStreamRetryResult.ready` means
+the controller is ready for Play. `failed` makes a new error available through
+`playback`. `superseded` means the call was interrupted by a source change or
+disposal. `unavailable` means there was no failure to retry. Use the observable
+`playing` state to show Pause after playback advances.
+
 ### Cache Management
 
 ```dart
@@ -239,6 +327,8 @@ The main widget for video playback.
 | `priorityIndex` | `int?` | `null` | Index for preload priority |
 | `placeholder` | `Widget?` | `null` | Loading placeholder |
 | `errorBuilder` | `Function?` | `null` | Error widget builder |
+| `retryErrorBuilder` | `Function?` | `null` | Error widget builder with the scoped retry action |
+| `showPlaybackControls` | `bool` | `true` | Show the built-in Play and Pause overlay when manual playback is needed |
 | `onInitialized` | `Function?` | `null` | Called when ready |
 | `onCompleted` | `Function?` | `null` | Called when finished |
 
