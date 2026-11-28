@@ -105,6 +105,10 @@ When another mounted player shows playback progress, the package pauses the
 previous player. Preloading and retrying a card can proceed while the current
 video plays. The paused card keeps its controller and position for resume.
 This also covers playback started through `onInitialized` and custom controls.
+If you select a card with `setActiveController`, the next global `play()`
+starts that card. Until it shows progress, `activeUrl`, Pause, and volume
+controls still target the current player. A card paused by a handoff can
+resume with a fresh `play()` call.
 
 ### TikTok-Style Feed
 

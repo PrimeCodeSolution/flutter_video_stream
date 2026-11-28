@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart'; // for kIsWeb
 import 'pool/controller_pool.dart';
 import 'video_stream.dart';
 import 'controller/video_stream_controller.dart';
+import 'controller/feed_video_controller.dart';
 
 /// The observable state of one [VideoStreamPlayer].
 enum VideoStreamPlaybackStatus { loading, recovering, ready, playing, failed }
@@ -412,6 +413,13 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
     }
     if (_status != VideoStreamPlaybackStatus.ready &&
         _status != VideoStreamPlaybackStatus.playing) {
+      return;
+    }
+
+    if (controller is FeedVideoController &&
+        controller.pausedForHandoff &&
+        value.isPlaying) {
+      unawaited(pause());
       return;
     }
 

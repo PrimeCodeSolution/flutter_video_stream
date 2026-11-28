@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:video_player/video_player.dart';
+import '../controller/feed_video_controller.dart';
 
 /// Factory function for conditional import
 WebPreloader getWebPreloader() => WebPreloader._();
@@ -77,7 +78,7 @@ class WebPreloader {
 
   Future<void> _initializeController(
       String url, Map<String, String>? headers) async {
-    final controller = VideoPlayerController.networkUrl(
+    final controller = FeedVideoController.networkUrl(
       Uri.parse(url),
       httpHeaders: headers ?? {},
     );

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:video_player/video_player.dart';
+import '../controller/feed_video_controller.dart';
 import '../video_stream.dart';
 
 /// Leases each [VideoPlayerController] to one player at a time and keeps idle
@@ -73,7 +74,7 @@ class ControllerPool {
 
     final playbackUrl =
         cacheUrl != url ? cacheUrl : VideoStream.getProxyUrl(url);
-    final controller = VideoPlayerController.networkUrl(
+    final controller = FeedVideoController.networkUrl(
       Uri.parse(playbackUrl),
       httpHeaders: headers,
     );
