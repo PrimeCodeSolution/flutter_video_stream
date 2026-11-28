@@ -8,9 +8,21 @@ class FeedVideoController extends VideoPlayerController {
 
   bool pausedForHandoff = false;
 
+  // A native stop can arrive between an app's Play request and the first
+  // position update. The request stays active until we send Pause.
+  bool _playRequested = false;
+  bool get hasPlayRequest => _playRequested;
+
   @override
   Future<void> play() {
+    _playRequested = true;
     pausedForHandoff = false;
     return super.play();
+  }
+
+  @override
+  Future<void> pause() {
+    _playRequested = false;
+    return super.pause();
   }
 }

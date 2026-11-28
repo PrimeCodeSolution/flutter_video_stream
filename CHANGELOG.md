@@ -1,3 +1,7 @@
+## 0.2.1
+
+- Fixed overlapping starts in `singlePlayerMode`. When one video starts playing, all other playing videos pause. Preloading continues.
+
 ## 0.2.0
 
 - **Breaking** — Change `pool.release(url)` to `pool.release(controller)`. Pass the instance from `acquire`. Same-URL players now have independent controllers.

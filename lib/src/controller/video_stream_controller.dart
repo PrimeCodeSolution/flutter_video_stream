@@ -114,15 +114,28 @@ class VideoStreamController extends ChangeNotifier {
       {required Object owner}) {
     final previous = _playingController;
     _playingController = controller;
-    if (!identical(previous, controller)) _nextPlay = null;
+    if (!identical(previous, controller)) {
+      _nextPlay = null;
+      // An already paused owner can still receive a late native resume.
+      if (previous is FeedVideoController) previous.pausedForHandoff = true;
+    }
     if (!identical(_activeOwner, owner)) {
       setActivePlayer(controller, url, owner: owner);
     }
-    if (previous != null && !identical(previous, controller)) {
-      // Audio focus may have already reported a stop. Still cancel playback
-      // and its position polling before a late native event can resume it.
-      if (previous is FeedVideoController) previous.pausedForHandoff = true;
-      _mountedPlayers[previous]?.pause();
+    // Snapshot before notifying listeners. A pause callback can detach a
+    // player or issue a fresh Play request on a previously idle one.
+    final competitors = _mountedPlayers.keys
+        .where((other) =>
+            !identical(other, controller) &&
+            (other.value.isPlaying ||
+                (other is FeedVideoController && other.hasPlayRequest)))
+        .toList();
+    for (final other in competitors) {
+      if (!identical(_playingController, controller)) break;
+      final player = _mountedPlayers[other];
+      if (player == null) continue;
+      if (other is FeedVideoController) other.pausedForHandoff = true;
+      player.pause();
     }
   }
 
