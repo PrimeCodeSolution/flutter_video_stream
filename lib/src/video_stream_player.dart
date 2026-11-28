@@ -391,8 +391,14 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
     if (_status == status && _playback.value.error == error) return;
     setState(
         () => _playback.value = VideoStreamPlaybackState(status, error: error));
-    VideoStream.controller.updateActivePlayer(this,
-        isPlaying: status == VideoStreamPlaybackStatus.playing);
+    final playing = _status == VideoStreamPlaybackStatus.playing;
+    final controller = _controller;
+    if (playing &&
+        VideoStream.instance.config.singlePlayerMode &&
+        controller != null) {
+      VideoStream.controller.takePlayback(controller, widget.url, owner: this);
+    }
+    VideoStream.controller.updateActivePlayer(this, isPlaying: playing);
   }
 
   void _onPlayerUpdate() {

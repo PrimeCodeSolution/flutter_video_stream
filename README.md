@@ -90,6 +90,22 @@ await VideoStream.initialize(
 );
 ```
 
+### Single-player feeds
+
+To have one card take over playback when it starts, enable single-player mode
+when initializing the package.
+
+```dart
+await VideoStream.initialize(
+  config: const VideoStreamConfig(singlePlayerMode: true),
+);
+```
+
+When another mounted player shows playback progress, the package pauses the
+previous player. Preloading and retrying a card can proceed while the current
+video plays. The paused card keeps its controller and position for resume.
+This also covers playback started through `onInitialized` and custom controls.
+
 ### TikTok-Style Feed
 
 ```dart
@@ -347,6 +363,7 @@ Configuration options for the package.
 | `preloadCount` | 2 | Videos to preload ahead |
 | `preloadBytes` | 2MB | Bytes to preload per video |
 | `poolSize` | 3 | Max concurrent controllers |
+| `singlePlayerMode` | false | Pause the previous player when another video starts playing |
 | `useProxy` | false | Enable localhost proxy |
 | `precache` | true | Enable precaching |
 | `keepCache` | true | Persist cache between sessions |

@@ -10,6 +10,8 @@ class VideoStreamController extends ChangeNotifier {
 
   VideoPlayerController? _activeController;
   String? _activeUrl;
+  // Global controls can target a new card before its Play request succeeds.
+  VideoPlayerController? _playingController;
   Object? _activeOwner;
   // Legacy callers can activate any controller previously passed to onInitialized.
   final _mountedPlayers = Map<VideoPlayerController,
@@ -76,16 +78,42 @@ class VideoStreamController extends ChangeNotifier {
   @internal
   void setActivePlayer(VideoPlayerController controller, String url,
       {required Object owner}) {
+    if (_isMuted && controller.value.volume != 0) controller.setVolume(0);
+    // Keep global controls on the playing card during a pending handoff.
+    if (_playingController != null &&
+        !identical(_playingController, controller)) {
+      return;
+    }
     _activeController = controller;
     _activeUrl = url;
     _activeOwner = owner;
     _activeIsPlaying = false;
-    if (_isMuted) controller.setVolume(0);
     _notifyAfterFrame();
+  }
+
+  /// Transfers exclusive playback on the first observed progress, including
+  /// playback started directly through an onInitialized controller.
+  @internal
+  void takePlayback(VideoPlayerController controller, String url,
+      {required Object owner}) {
+    final previous = _playingController;
+    _playingController = controller;
+    if (!identical(_activeOwner, owner)) {
+      setActivePlayer(controller, url, owner: owner);
+    }
+    if (previous != null &&
+        !identical(previous, controller) &&
+        previous.value.isPlaying) {
+      _mountedPlayers[previous]?.pause();
+    }
   }
 
   @internal
   void updateActivePlayer(Object owner, {required bool isPlaying}) {
+    if (!isPlaying &&
+        identical(_mountedPlayers[_playingController]?.owner, owner)) {
+      _playingController = null;
+    }
     if (!identical(_activeOwner, owner) || _activeIsPlaying == isPlaying) {
       return;
     }
@@ -97,6 +125,7 @@ class VideoStreamController extends ChangeNotifier {
   void clearActivePlayer(Object owner, VideoPlayerController controller) {
     if (!identical(_mountedPlayers[controller]?.owner, owner)) return;
     _mountedPlayers.remove(controller);
+    if (identical(_playingController, controller)) _playingController = null;
     if (identical(_activeController, controller) &&
         (_activeOwner == null || identical(_activeOwner, owner))) {
       setActiveController(null, null);

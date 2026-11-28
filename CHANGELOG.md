@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Added `VideoStreamConfig.singlePlayerMode` for feeds that pause the previous
+  video when another starts playing. Other cards can continue preloading.
+
 - Added player-scoped retry, observable playback state, and an optional custom
   error builder with access to the same retry action as the default UI.
 - Added a keyboard-accessible **Retry video** button. A successful retry loads

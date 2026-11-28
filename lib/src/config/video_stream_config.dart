@@ -15,6 +15,10 @@ class VideoStreamConfig {
   /// Maximum number of concurrent video controllers in the pool
   final int poolSize;
 
+  /// Pause the previously playing card once another VideoStreamPlayer starts
+  /// advancing. Other cards can still initialize, preload, and recover.
+  final bool singlePlayerMode;
+
   /// Logging level
   final LogLevel logLevel;
 
@@ -88,6 +92,7 @@ class VideoStreamConfig {
     this.preloadCount = 2,
     this.preloadBytes = 2 * 1024 * 1024, // 2MB
     this.poolSize = 3,
+    this.singlePlayerMode = false,
     this.logLevel = LogLevel.none,
     this.precache = true,
     this.precacheWeb = true,
