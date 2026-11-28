@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:video_player/video_player.dart';
 
+import 'feed_video_controller.dart';
+
 /// Singleton controller for the currently active video.
 /// Abstracts away video_player internals from consuming apps.
 class VideoStreamController extends ChangeNotifier {
@@ -10,8 +12,10 @@ class VideoStreamController extends ChangeNotifier {
 
   VideoPlayerController? _activeController;
   String? _activeUrl;
-  // Global controls can target a new card before its Play request succeeds.
+  // The last player to show progress owns controls through transient stops.
   VideoPlayerController? _playingController;
+  // A legacy registration can select a different card for the next Play.
+  ({VideoPlayerController controller, String? url})? _nextPlay;
   Object? _activeOwner;
   // Legacy callers can activate any controller previously passed to onInitialized.
   final _mountedPlayers = Map<VideoPlayerController,
@@ -47,8 +51,20 @@ class VideoStreamController extends ChangeNotifier {
   String? get activeUrl => _activeUrl;
 
   /// Registers a controller for global playback and volume commands.
+  /// In single-player mode, selecting another mounted card targets the next
+  /// [play]. Other commands stay with the current card until playback advances.
   /// Pass null for both arguments to clear the current registration.
   void setActiveController(VideoPlayerController? controller, String? url) {
+    _nextPlay = null;
+    if (controller != null &&
+        _playingController != null &&
+        identical(_activeController, _playingController) &&
+        _mountedPlayers.containsKey(controller)) {
+      if (!identical(controller, _playingController)) {
+        _nextPlay = (controller: controller, url: url);
+      }
+      return;
+    }
     _activeOwner = null;
     _activeController = controller;
     _activeUrl = url;
@@ -98,22 +114,20 @@ class VideoStreamController extends ChangeNotifier {
       {required Object owner}) {
     final previous = _playingController;
     _playingController = controller;
+    if (!identical(previous, controller)) _nextPlay = null;
     if (!identical(_activeOwner, owner)) {
       setActivePlayer(controller, url, owner: owner);
     }
-    if (previous != null &&
-        !identical(previous, controller) &&
-        previous.value.isPlaying) {
+    if (previous != null && !identical(previous, controller)) {
+      // Audio focus may have already reported a stop. Still cancel playback
+      // and its position polling before a late native event can resume it.
+      if (previous is FeedVideoController) previous.pausedForHandoff = true;
       _mountedPlayers[previous]?.pause();
     }
   }
 
   @internal
   void updateActivePlayer(Object owner, {required bool isPlaying}) {
-    if (!isPlaying &&
-        identical(_mountedPlayers[_playingController]?.owner, owner)) {
-      _playingController = null;
-    }
     if (!identical(_activeOwner, owner) || _activeIsPlaying == isPlaying) {
       return;
     }
@@ -125,10 +139,11 @@ class VideoStreamController extends ChangeNotifier {
   void clearActivePlayer(Object owner, VideoPlayerController controller) {
     if (!identical(_mountedPlayers[controller]?.owner, owner)) return;
     _mountedPlayers.remove(controller);
+    if (identical(_nextPlay?.controller, controller)) _nextPlay = null;
     if (identical(_playingController, controller)) _playingController = null;
     if (identical(_activeController, controller) &&
         (_activeOwner == null || identical(_activeOwner, owner))) {
-      setActiveController(null, null);
+      setActiveController(_nextPlay?.controller, _nextPlay?.url);
     }
   }
 
@@ -151,10 +166,11 @@ class VideoStreamController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Resume playback of the currently active video.
+  /// Plays the selected video, or resumes the active video.
   void play() {
     _isPaused = false;
-    final controller = _activeController;
+    final controller = _nextPlay?.controller ?? _activeController;
+    _nextPlay = null;
     if (controller != null) {
       final play = _mountedPlayers[controller]?.play ?? controller.play;
       play();
@@ -196,6 +212,8 @@ class VideoStreamController extends ChangeNotifier {
 
   /// Reset state (e.g., when disposing).
   void reset() {
+    _playingController = null;
+    _nextPlay = null;
     _activeController = null;
     _activeUrl = null;
     _activeOwner = null;

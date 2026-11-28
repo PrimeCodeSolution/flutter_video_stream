@@ -242,6 +242,126 @@ void main() {
       await initializeStream(singlePlayerMode: true);
     });
 
+    const nextUrl = 'https://example.com/next.mp4';
+    final global = VideoStream.controller;
+    late GlobalKey<VideoStreamPlayerState> nextCard;
+    late VideoPlayerController rawA;
+    late VideoPlayerController rawB;
+    late int aId;
+    late int bId;
+
+    Future<void> startFirstCard(WidgetTester tester) async {
+      final firstCard = GlobalKey<VideoStreamPlayerState>();
+      nextCard = GlobalKey<VideoStreamPlayerState>();
+      await tester.pumpWidget(MaterialApp(
+        home: Column(children: [
+          Expanded(
+              child: VideoStreamPlayer(
+            key: firstCard,
+            url: _url,
+            autoPlay: false,
+            onInitialized: (controller) => rawA = controller,
+          )),
+          Expanded(
+              child: VideoStreamPlayer(
+            key: nextCard,
+            url: nextUrl,
+            priorityIndex: 2,
+            autoPlay: false,
+            onInitialized: (controller) => rawB = controller,
+          )),
+        ]),
+      ));
+      await _pumpUntil(
+          tester,
+          () =>
+              firstCard.currentState!.playback.value.status ==
+                  VideoStreamPlaybackStatus.ready &&
+              nextCard.currentState!.playback.value.status ==
+                  VideoStreamPlaybackStatus.ready);
+      aId = platform.sources.indexWhere((source) => source.uri == _url) + 1;
+      bId = platform.sources.indexWhere((source) => source.uri == nextUrl) + 1;
+      await firstCard.currentState!.play();
+      platform.positions[aId] = const Duration(milliseconds: 200);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(global.activeUrl, _url);
+    }
+
+    testWidgets(
+        'legacy Play starts the selected card while Pause and mute follow playback',
+        (tester) async {
+      await startFirstCard(tester);
+      global.setActiveController(rawB, nextUrl);
+      global.play();
+      await tester.pump();
+      expect(rawA.value.isPlaying, isTrue);
+      expect(rawB.value.isPlaying, isTrue);
+      expect(global.activeUrl, _url);
+      expect(global.isPaused, isFalse);
+
+      global.mute();
+      expect(rawA.value.volume, 0);
+      expect(rawB.value.volume, 1);
+      global.pause();
+      await tester.pump();
+      expect(rawA.value.isPlaying, isFalse);
+      expect(rawB.value.isPlaying, isTrue);
+
+      platform.positions[bId] = const Duration(milliseconds: 200);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(global.activeUrl, nextUrl);
+      expect(rawB.value.volume, 0);
+      global.pause();
+      expect(rawB.value.isPlaying, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+        'a pending legacy selection survives removal of the playing card',
+        (tester) async {
+      await startFirstCard(tester);
+      global.setActiveController(rawB, nextUrl);
+      platform.fail(aId, 'Current video failed');
+      await tester.pump();
+      expect(global.activeUrl, nextUrl);
+      global.play();
+      await tester.pump();
+      expect(rawB.value.isPlaying, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+        'a transient native stop and resume cannot reclaim a completed handoff',
+        (tester) async {
+      await startFirstCard(tester);
+      await nextCard.currentState!.play();
+      platform.events[aId]!.add(VideoEvent(
+          eventType: VideoEventType.isPlayingStateUpdate, isPlaying: false));
+      await tester.pump();
+      expect(rawA.value.isPlaying, isFalse);
+      platform.positions[bId] = const Duration(milliseconds: 200);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(global.activeUrl, nextUrl);
+
+      platform.events[aId]!.add(VideoEvent(
+          eventType: VideoEventType.isPlayingStateUpdate, isPlaying: true));
+      platform.positions[aId] = const Duration(milliseconds: 600);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(global.activeUrl, nextUrl);
+      expect(rawB.value.isPlaying, isTrue);
+      expect(rawA.value.isPlaying, isFalse);
+
+      // The same controller can reclaim playback after a fresh app request.
+      await rawA.play();
+      expect(global.activeUrl, nextUrl);
+      platform.positions[aId] = const Duration(milliseconds: 800);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(global.activeUrl, _url);
+      expect(rawA.value.isPlaying, isTrue);
+      expect(rawB.value.isPlaying, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('hands off on progress while other cards load and retry',
         (tester) async {
       final a = GlobalKey<VideoStreamPlayerState>();
