@@ -20,13 +20,10 @@ void main() {
   final originalVideoPlatform = VideoPlayerPlatform.instance;
   final originalPathProvider = PathProviderPlatform.instance;
 
-  setUp(() async {
-    temp = await Directory.systemTemp.createTemp('video_retry_test');
-    platform = FakeVideoPlatform();
-    VideoPlayerPlatform.instance = platform;
-    PathProviderPlatform.instance = _TempPathProvider(temp.path);
-    await VideoStream.initialize(
-      config: const VideoStreamConfig(
+  Future<void> initializeStream({bool singlePlayerMode = false}) {
+    return VideoStream.initialize(
+      config: VideoStreamConfig(
+        singlePlayerMode: singlePlayerMode,
         useIsolates: false,
         evictOnStartup: false,
         precache: false,
@@ -34,6 +31,14 @@ void main() {
         poolSize: 1,
       ),
     );
+  }
+
+  setUp(() async {
+    temp = await Directory.systemTemp.createTemp('video_retry_test');
+    platform = FakeVideoPlatform();
+    VideoPlayerPlatform.instance = platform;
+    PathProviderPlatform.instance = _TempPathProvider(temp.path);
+    await initializeStream();
   });
 
   tearDown(() async {
@@ -229,6 +234,92 @@ void main() {
         tester.getSemantics(find.widgetWithText(TextButton, 'Retry video'));
     expect(button.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  group('single-player mode', () {
+    setUp(() async {
+      await VideoStream.dispose();
+      await initializeStream(singlePlayerMode: true);
+    });
+
+    testWidgets('hands off on progress while other cards load and retry',
+        (tester) async {
+      final a = GlobalKey<VideoStreamPlayerState>();
+      final b = GlobalKey<VideoStreamPlayerState>();
+      const otherUrl = 'https://example.com/other.mp4';
+      late VideoPlayerController rawA;
+      late VideoPlayerController rawB;
+      Widget feed({bool mountB = false}) => MaterialApp(
+              home: Column(children: [
+            Expanded(
+                child: VideoStreamPlayer(
+              key: a,
+              url: _url,
+              autoPlay: false,
+              onInitialized: (c) => rawA = c,
+            )),
+            if (mountB)
+              Expanded(
+                  child: VideoStreamPlayer(
+                key: b,
+                url: otherUrl,
+                autoPlay: false,
+                onInitialized: (c) => rawB = c,
+              )),
+          ]));
+
+      await tester.pumpWidget(feed());
+      await _pumpUntil(
+          tester,
+          () =>
+              a.currentState!.playback.value.status ==
+              VideoStreamPlaybackStatus.ready);
+      await a.currentState!.play();
+      platform.positions[1] = const Duration(milliseconds: 200);
+      await tester.pump(const Duration(milliseconds: 200));
+
+      await tester.pumpWidget(feed(mountB: true));
+      await _pumpUntil(
+          tester,
+          () =>
+              b.currentState!.playback.value.status ==
+              VideoStreamPlaybackStatus.ready);
+      expect(rawA.value.isPlaying, isTrue);
+      platform.failPlayCommand = true;
+      await b.currentState!.play();
+      expect(b.currentState!.playback.value.status,
+          VideoStreamPlaybackStatus.failed);
+      expect(VideoStream.controller.activeUrl, _url);
+      platform.failPlayCommand = false;
+      final retry = b.currentState!.retry();
+      await _pumpUntil(
+          tester,
+          () =>
+              b.currentState!.playback.value.status ==
+              VideoStreamPlaybackStatus.ready);
+      expect(await retry, VideoStreamRetryResult.ready);
+      expect(rawA.value.isPlaying, isTrue);
+
+      // Direct controller commands participate in the same handoff.
+      await rawB.play();
+      expect(rawA.value.isPlaying, isTrue);
+      platform.positions[3] = const Duration(milliseconds: 200);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(rawA.value.isPlaying, isFalse);
+      expect(rawA.value.isInitialized, isTrue);
+      expect(rawB.value.isPlaying, isTrue);
+      expect(VideoStream.controller.activeUrl, otherUrl);
+      expect(a.currentState!.playback.value.status,
+          VideoStreamPlaybackStatus.ready);
+
+      await a.currentState!.play();
+      platform.positions[1] = const Duration(milliseconds: 500);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(rawB.value.isPlaying, isFalse);
+      expect(rawA.value.isPlaying, isTrue);
+      expect(VideoStream.controller.activeUrl, _url);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
   });
 
   testWidgets('event failure exposes Retry and Play semantics actions',
