@@ -11,8 +11,9 @@ class VideoStreamController extends ChangeNotifier {
   VideoPlayerController? _activeController;
   String? _activeUrl;
   Object? _activeOwner;
-  VoidCallback? _playActive;
-  VoidCallback? _pauseActive;
+  // Legacy callers can activate any controller previously passed to onInitialized.
+  final _mountedPlayers = Map<VideoPlayerController,
+      ({Object owner, VoidCallback play, VoidCallback pause})>.identity();
   bool _activeIsPlaying = false;
 
   // State
@@ -43,12 +44,10 @@ class VideoStreamController extends ChangeNotifier {
   bool get hasActiveVideo => _activeController != null;
   String? get activeUrl => _activeUrl;
 
-  /// Called internally by VideoStreamPlayer when it becomes active.
-  /// This is package-private - not intended for external use.
+  /// Registers a controller for global playback and volume commands.
+  /// Pass null for both arguments to clear the current registration.
   void setActiveController(VideoPlayerController? controller, String? url) {
     _activeOwner = null;
-    _playActive = null;
-    _pauseActive = null;
     _activeController = controller;
     _activeUrl = url;
 
@@ -63,20 +62,23 @@ class VideoStreamController extends ChangeNotifier {
     _notifyAfterFrame();
   }
 
-  /// Registers scoped playback actions for the current player widget.
+  /// Routes global commands for a mounted controller through its player.
   @internal
-  void setActivePlayer(
-    VideoPlayerController controller,
-    String url, {
+  void attachPlayer(
+    VideoPlayerController controller, {
     required Object owner,
     required VoidCallback play,
     required VoidCallback pause,
   }) {
+    _mountedPlayers[controller] = (owner: owner, play: play, pause: pause);
+  }
+
+  @internal
+  void setActivePlayer(VideoPlayerController controller, String url,
+      {required Object owner}) {
     _activeController = controller;
     _activeUrl = url;
     _activeOwner = owner;
-    _playActive = play;
-    _pauseActive = pause;
     _activeIsPlaying = false;
     if (_isMuted) controller.setVolume(0);
     _notifyAfterFrame();
@@ -92,8 +94,13 @@ class VideoStreamController extends ChangeNotifier {
   }
 
   @internal
-  void clearActivePlayer(Object owner) {
-    if (identical(_activeOwner, owner)) setActiveController(null, null);
+  void clearActivePlayer(Object owner, VideoPlayerController controller) {
+    if (!identical(_mountedPlayers[controller]?.owner, owner)) return;
+    _mountedPlayers.remove(controller);
+    if (identical(_activeController, controller) &&
+        (_activeOwner == null || identical(_activeOwner, owner))) {
+      setActiveController(null, null);
+    }
   }
 
   void _notifyAfterFrame() {
@@ -107,11 +114,10 @@ class VideoStreamController extends ChangeNotifier {
   /// Pause the currently active video.
   void pause() {
     _isPaused = true;
-    final pauseActive = _pauseActive;
-    if (pauseActive != null) {
-      pauseActive();
-    } else {
-      _activeController?.pause();
+    final controller = _activeController;
+    if (controller != null) {
+      final pause = _mountedPlayers[controller]?.pause ?? controller.pause;
+      pause();
     }
     notifyListeners();
   }
@@ -119,11 +125,10 @@ class VideoStreamController extends ChangeNotifier {
   /// Resume playback of the currently active video.
   void play() {
     _isPaused = false;
-    final playActive = _playActive;
-    if (playActive != null) {
-      playActive();
-    } else {
-      _activeController?.play();
+    final controller = _activeController;
+    if (controller != null) {
+      final play = _mountedPlayers[controller]?.play ?? controller.play;
+      play();
     }
     notifyListeners();
   }
@@ -165,8 +170,6 @@ class VideoStreamController extends ChangeNotifier {
     _activeController = null;
     _activeUrl = null;
     _activeOwner = null;
-    _playActive = null;
-    _pauseActive = null;
     _activeIsPlaying = false;
     _isPaused = false;
     _isMuted = false;

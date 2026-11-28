@@ -233,7 +233,11 @@ For custom error UI inside the player, use
 `errorBuilder` still works. If you supply both, the player uses
 `retryErrorBuilder`.
 
-Concurrent calls share one retry future. `VideoStreamRetryResult.ready` means
+Each mounted player has its own controller, even when two players use the
+same URL and headers. The pool can reuse a healthy, paused controller after
+its player releases it.
+
+Concurrent retry calls on the same player share one future. `VideoStreamRetryResult.ready` means
 the controller is ready for Play. `failed` makes a new error available through
 `playback`. `superseded` means the call was interrupted by a source change or
 disposal. `unavailable` means there was no failure to retry. Use the observable

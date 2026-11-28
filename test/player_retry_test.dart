@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:io';
 import 'dart:ui' show SemanticsAction;
 
@@ -7,20 +6,23 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_video_stream/flutter_video_stream.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:video_player/video_player.dart' show VideoPlayerController;
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
+
+import 'support/fake_video_platform.dart';
 
 const _url = 'https://example.com/video.mp4';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  late _VideoPlatform platform;
+  late FakeVideoPlatform platform;
   late Directory temp;
   final originalVideoPlatform = VideoPlayerPlatform.instance;
   final originalPathProvider = PathProviderPlatform.instance;
 
   setUp(() async {
     temp = await Directory.systemTemp.createTemp('video_retry_test');
-    platform = _VideoPlatform();
+    platform = FakeVideoPlatform();
     VideoPlayerPlatform.instance = platform;
     PathProviderPlatform.instance = _TempPathProvider(temp.path);
     await VideoStream.initialize(
@@ -43,51 +45,161 @@ void main() {
     await temp.delete(recursive: true);
   });
 
-  test('reacquiring a failed source gives a fresh controller', () async {
-    final pool = VideoStream.instance.controllerPool;
-    final old = await pool.acquire(_url);
-    final second = await pool.acquire(_url);
-    expect(second, same(old));
+  test(
+    'simultaneous leases are exclusive and idle reuse matches headers',
+    () async {
+      final pool = VideoStream.instance.controllerPool;
+      const headers = {'X-Video': 'a', 'X-Type': 'video'};
+      const sameHeaders = {'X-Type': 'video', 'X-Video': 'a'};
+      final controllers = await Future.wait([
+        pool.acquire(_url, headers: headers),
+        pool.acquire(_url, headers: sameHeaders),
+      ]);
+      expect(controllers.first, isNot(same(controllers.last)));
 
+      pool.release(controllers.first);
+      pool.release(controllers.last);
+      final reused = await pool.acquire(_url, headers: headers);
+      expect(reused, same(controllers.last));
+      expect(platform.sources, hasLength(2));
+
+      pool.release(reused);
+      final other = await pool.acquire(_url, headers: {'X-Video': 'b'});
+      expect(other, isNot(same(reused)));
+      expect(platform.sources.last.httpHeaders, {'X-Video': 'b'});
+      pool.release(other);
+      await Future<void>.delayed(Duration.zero);
+      expect(platform.disposed, hasLength(2));
+    },
+  );
+
+  test('a late release disposes only the failed lease', () async {
+    final pool = VideoStream.instance.controllerPool;
+    final failed = await pool.acquire(_url);
     platform.fail(1, 'Playback failed');
     await Future<void>.delayed(Duration.zero);
-    expect(old.value.hasError, isTrue);
+    expect(failed.value.hasError, isTrue);
+    pool.retire(failed);
 
+    final surviving = await pool.acquire(_url);
     final replacement = await pool.acquire(_url);
-    expect(replacement, isNot(same(old)));
-    expect(replacement.value.isInitialized, isTrue);
-
-    pool.release(old);
-    await Future<void>.delayed(Duration.zero);
+    expect(replacement, isNot(same(surviving)));
     expect(platform.disposed, isEmpty);
-    pool.release(second);
+
+    pool.release(failed);
     await Future<void>.delayed(Duration.zero);
     expect(platform.disposed, [1]);
-
-    final another = await pool.acquire('https://example.com/another.mp4');
-    pool.release(another);
-    pool.release(old);
-    await Future<void>.delayed(Duration.zero);
-    expect(await pool.acquire(_url), same(replacement));
-    expect(platform.disposed, [1, 3]);
-    pool.release(replacement);
+    expect(surviving.value.isInitialized, isTrue);
+    expect(replacement.value.isInitialized, isTrue);
+    pool.release(surviving);
     pool.release(replacement);
   });
 
-  test('concurrent acquisitions share an instance only for matching headers',
-      () async {
-    final pool = VideoStream.instance.controllerPool;
-    final controllers = await Future.wait([
-      pool.acquire(_url, headers: {'X-Video': 'a', 'X-Type': 'video'}),
-      pool.acquire(_url, headers: {'X-Type': 'video', 'X-Video': 'a'}),
-      pool.acquire(_url, headers: {'X-Video': 'b'}),
-    ]);
-    expect(controllers[0], same(controllers[1]));
-    expect(controllers[2], isNot(same(controllers[0])));
-    expect(platform.sources, hasLength(2));
-    for (final controller in controllers) {
-      pool.release(controller);
+  testWidgets('retrying one mounted player leaves its peer playing',
+      (tester) async {
+    final a = GlobalKey<VideoStreamPlayerState>();
+    final b = GlobalKey<VideoStreamPlayerState>();
+    final aControllers = <VideoPlayerController>[];
+    late VideoPlayerController bController;
+    const headers = {'X-Video': 'shared'};
+    Widget players({bool includeB = false}) => MaterialApp(
+          home: Column(
+            children: [
+              Expanded(
+                child: VideoStreamPlayer(
+                  key: a,
+                  url: _url,
+                  headers: headers,
+                  autoPlay: false,
+                  muted: true,
+                  looping: false,
+                  onInitialized: aControllers.add,
+                ),
+              ),
+              if (includeB)
+                Expanded(
+                  child: VideoStreamPlayer(
+                    key: b,
+                    url: _url,
+                    headers: headers,
+                    autoPlay: false,
+                    onInitialized: (controller) => bController = controller,
+                  ),
+                ),
+            ],
+          ),
+        );
+
+    await tester.pumpWidget(players());
+    await _pumpUntil(tester, () => aControllers.isNotEmpty);
+    platform.failPlayCommand = true;
+    await a.currentState!.play();
+    expect(
+      a.currentState!.playback.value.status,
+      VideoStreamPlaybackStatus.failed,
+    );
+    final failedController = aControllers.single;
+
+    platform.failPlayCommand = false;
+    await tester.pumpWidget(players(includeB: true));
+    await _pumpUntil(
+      tester,
+      () =>
+          b.currentState!.playback.value.status ==
+          VideoStreamPlaybackStatus.ready,
+    );
+    await b.currentState!.play();
+
+    Future<void> advanceB(int milliseconds) async {
+      final position = Duration(milliseconds: milliseconds);
+      platform.positions[2] = position;
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(bController.value.position, position);
+      expect(
+        b.currentState!.playback.value.status,
+        VideoStreamPlaybackStatus.playing,
+      );
+      expect(bController.value.volume, 1);
+      expect(bController.value.isLooping, isTrue);
     }
+
+    await advanceB(200);
+    platform.initializeAutomatically = false;
+    final retry = a.currentState!.retry();
+    expect(a.currentState!.retry(), same(retry));
+    await advanceB(400);
+    await _pumpUntil(tester, () => platform.sources.length == 3);
+    expect(
+      a.currentState!.playback.value.status,
+      VideoStreamPlaybackStatus.recovering,
+    );
+    platform.ready(3);
+    await tester.pump();
+    expect(await retry, VideoStreamRetryResult.ready);
+    final replacement = aControllers.last;
+    expect(replacement, isNot(same(bController)));
+    expect(replacement.value.isPlaying, isFalse);
+    expect(replacement.value.isLooping, isFalse);
+    expect(replacement.value.volume, 0);
+    expect(platform.played, 2);
+    await advanceB(600);
+
+    VideoStream.instance.controllerPool.release(failedController);
+    await a.currentState!.play();
+    platform.positions[3] = const Duration(milliseconds: 200);
+    await advanceB(800);
+    expect(
+      a.currentState!.playback.value.status,
+      VideoStreamPlaybackStatus.playing,
+    );
+    await a.currentState!.pause();
+    await advanceB(1000);
+    expect(
+      a.currentState!.playback.value.status,
+      VideoStreamPlaybackStatus.ready,
+    );
+    expect(platform.disposed, [1]);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('event failure exposes Retry and Play semantics actions',
@@ -191,6 +303,91 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  for (final commandFails in [false, true]) {
+    final failure = commandFails ? 'command rejection' : 'error event';
+    testWidgets('legacy first-play $failure clears the global registration',
+        (tester) async {
+      final key = GlobalKey<VideoStreamPlayerState>();
+      final global = VideoStream.controller;
+      await tester.pumpWidget(_player(
+        key,
+        onInitialized: (controller) =>
+            global.setActiveController(controller, _url),
+      ));
+      await _pumpUntil(tester, () => global.hasActiveVideo);
+      expect(global.activeUrl, _url);
+      platform.failPlayCommand = commandFails;
+      platform.failPlayEvent = !commandFails;
+      global.play();
+      await tester.pump();
+      expect(key.currentState!.playback.value.status,
+          VideoStreamPlaybackStatus.failed);
+      expect(global.hasActiveVideo, isFalse);
+      expect(global.activeUrl, isNull);
+      expect(find.text('Retry video'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('late legacy cleanup preserves a replacement with the same URL',
+      (tester) async {
+    final global = VideoStream.controller;
+    final oldKey = GlobalKey<VideoStreamPlayerState>();
+    final initialized = <VideoPlayerController>[];
+    void register(VideoPlayerController controller) {
+      initialized.add(controller);
+      global.setActiveController(controller, _url);
+    }
+
+    Widget players({required bool includeReplacement}) => MaterialApp(
+          home: Row(children: [
+            Expanded(
+                child: VideoStreamPlayer(
+              key: oldKey,
+              url: _url,
+              autoPlay: false,
+              headers: const {'X-Video': 'old'},
+              onInitialized: register,
+            )),
+            if (includeReplacement)
+              Expanded(
+                  child: VideoStreamPlayer(
+                url: _url,
+                autoPlay: false,
+                onInitialized: register,
+              )),
+          ]),
+        );
+    await tester.pumpWidget(players(includeReplacement: false));
+    await _pumpUntil(tester, () => global.hasActiveVideo);
+    await tester.pumpWidget(players(includeReplacement: true));
+    await _pumpUntil(tester, () => initialized.length == 2);
+    final replacement = initialized.last;
+
+    platform.fail(1, 'Old video failed');
+    await tester.pump();
+    expect(oldKey.currentState!.playback.value.status,
+        VideoStreamPlaybackStatus.failed);
+    expect(global.hasActiveVideo, isTrue);
+    expect(global.activeUrl, _url);
+    global.mute();
+    global.play();
+    await tester.pump();
+    expect(replacement.value.isPlaying, isTrue);
+    expect(platform.volumes[2], 0.0);
+    global.pause();
+    global.unmute();
+    await tester.pump();
+    expect(replacement.value.isPlaying, isFalse);
+    expect(platform.volumes[2], 1.0);
+
+    // Re-register through the legacy API and release a healthy controller.
+    global.setActiveController(replacement, _url);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(global.hasActiveVideo, isFalse);
+    expect(global.activeUrl, isNull);
+  });
+
   testWidgets('a thrown play command preserves the existing errorBuilder',
       (tester) async {
     final key = GlobalKey<VideoStreamPlayerState>();
@@ -213,6 +410,119 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('keyboard retry restores the next action and announces recovery',
+      (tester) async {
+    final key = GlobalKey<VideoStreamPlayerState>();
+    platform.initializeAutomatically = false;
+    await tester.pumpWidget(_player(key));
+    await _pumpUntil(tester, () => platform.sources.length == 1);
+    platform.fail(1, 'Initial failure');
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    bool focused(String label) =>
+        Focus.of(tester.element(find.text(label))).hasPrimaryFocus;
+    bool announced(Pattern label) => tester
+        .getSemantics(find.bySemanticsLabel(label))
+        .flagsCollection
+        .isLiveRegion;
+    expect(focused('Retry video'), isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await _pumpUntil(tester, () => platform.sources.length == 2);
+    expect(announced('Retrying video'), isTrue);
+    platform.fail(2, 'Still unavailable');
+    await tester.pump();
+    await tester.pump();
+    expect(announced(RegExp('Still unavailable')), isTrue);
+    expect(focused('Retry video'), isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await _pumpUntil(tester, () => platform.sources.length == 3);
+    platform.ready(3);
+    await tester.pump();
+    await tester.pump();
+    expect(announced('Video ready to play'), isTrue);
+    expect(focused('Play video'), isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(platform.played, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('keyboard retry leaves focus with the user during recovery',
+      (tester) async {
+    final key = GlobalKey<VideoStreamPlayerState>();
+    platform.initializeAutomatically = false;
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: Column(children: [
+      Expanded(child: VideoStreamPlayer(key: key, url: _url)),
+      TextButton(onPressed: () {}, child: const Text('Outside')),
+    ]))));
+    await _pumpUntil(tester, () => platform.sources.length == 1);
+    platform.fail(1, 'Initial failure');
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await _pumpUntil(tester, () => platform.sources.length == 2);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    final outside = Focus.of(tester.element(find.text('Outside')));
+    expect(outside.hasPrimaryFocus, isTrue);
+    platform.ready(2);
+    await tester.pump();
+    await tester.pump();
+    expect(outside.hasPrimaryFocus, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('recovered video sizes its overlay in an unbounded column',
+      (tester) async {
+    final key = GlobalKey<VideoStreamPlayerState>();
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: SingleChildScrollView(
+      child: Column(children: [
+        const SizedBox(height: 80),
+        SizedBox(
+            width: 320,
+            child: VideoStreamPlayer(key: key, url: _url, autoPlay: false)),
+        TextButton(
+            onPressed: () => key.currentState!.play(),
+            child: const Text('External play')),
+      ]),
+    ))));
+    await _pumpUntil(
+        tester,
+        () =>
+            key.currentState!.playback.value.status ==
+            VideoStreamPlaybackStatus.ready);
+    final original = tester.getRect(find.byKey(key));
+    platform.failPlayCommand = true;
+    await tester.tap(find.text('External play'));
+    await tester.pump();
+    await tester.tap(find.text('Retry video'));
+    await _pumpUntil(
+        tester,
+        () =>
+            key.currentState!.playback.value.status ==
+            VideoStreamPlaybackStatus.ready);
+    expect(tester.takeException(), isNull);
+    final bounds = tester.getRect(find.byKey(key));
+    expect(bounds, original);
+    expect(bounds.size, const Size(320, 240));
+    final button =
+        tester.getRect(find.widgetWithText(FilledButton, 'Play video'));
+    expect(bounds.contains(button.topLeft), isTrue);
+    expect(bounds.contains(button.bottomRight), isTrue);
+    final external =
+        tester.getRect(find.widgetWithText(TextButton, 'External play'));
+    expect(external.top, greaterThanOrEqualTo(bounds.bottom));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('source change and disposal supersede older retry results',
       (tester) async {
     final key = GlobalKey<VideoStreamPlayerState>();
@@ -220,7 +530,7 @@ void main() {
     Widget player(String url) => _player(
           key,
           url: url,
-          onReady: initialized.add,
+          onInitialized: (controller) => initialized.add(controller.dataSource),
         );
     platform.initializeAutomatically = false;
     await tester.pumpWidget(player(_url));
@@ -263,7 +573,7 @@ Widget _player(
   String url = _url,
   bool autoPlay = false,
   bool muted = false,
-  void Function(String)? onReady,
+  void Function(VideoPlayerController)? onInitialized,
   Widget Function(BuildContext, Object)? errorBuilder,
   Widget Function(
           BuildContext, Object, Future<VideoStreamRetryResult> Function())?
@@ -280,7 +590,7 @@ Widget _player(
           headers: const {'X-Video': 'retry'},
           errorBuilder: errorBuilder,
           retryErrorBuilder: retryErrorBuilder,
-          onInitialized: (controller) => onReady?.call(controller.dataSource),
+          onInitialized: onInitialized,
         ),
       ),
     );
@@ -312,88 +622,4 @@ class _TempPathProvider extends PathProviderPlatform {
 
   @override
   Future<String> getTemporaryPath() async => path;
-}
-
-class _VideoPlatform extends VideoPlayerPlatform {
-  final sources = <DataSource>[];
-  final events = <int, StreamController<VideoEvent>>{};
-  final disposed = <int>[];
-  final volumes = <int, double>{};
-  final looping = <int, bool>{};
-  final positions = <int, Duration>{};
-  bool initializeAutomatically = true;
-  bool failPlayCommand = false;
-  bool failPlayEvent = false;
-  int played = 0;
-
-  @override
-  Future<void> init() async {}
-
-  @override
-  Future<int> create(DataSource dataSource) async {
-    sources.add(dataSource);
-    final id = sources.length;
-    events[id] = StreamController<VideoEvent>();
-    if (initializeAutomatically) ready(id);
-    return id;
-  }
-
-  void ready(int id) {
-    events[id]!.add(VideoEvent(
-      eventType: VideoEventType.initialized,
-      size: const Size(320, 240),
-      duration: const Duration(seconds: 10),
-    ));
-  }
-
-  void fail(int id, String message) {
-    events[id]!
-        .addError(PlatformException(code: 'test_error', message: message));
-  }
-
-  @override
-  Stream<VideoEvent> videoEventsFor(int playerId) => events[playerId]!.stream;
-
-  @override
-  Future<void> dispose(int playerId) async {
-    disposed.add(playerId);
-    await events[playerId]!.close();
-  }
-
-  @override
-  Widget buildView(int playerId) => const SizedBox();
-
-  @override
-  Future<void> play(int playerId) async {
-    played++;
-    if (failPlayCommand) {
-      throw PlatformException(code: 'play_failed', message: 'Command failed');
-    }
-    if (failPlayEvent) fail(playerId, 'Event failed');
-  }
-
-  @override
-  Future<void> pause(int playerId) async {}
-
-  @override
-  Future<void> setVolume(int playerId, double volume) async {
-    volumes[playerId] = volume;
-  }
-
-  @override
-  Future<void> setLooping(int playerId, bool shouldLoop) async {
-    looping[playerId] = shouldLoop;
-  }
-
-  @override
-  Future<void> setPlaybackSpeed(int playerId, double speed) async {}
-
-  @override
-  Future<void> seekTo(int playerId, Duration position) async {
-    positions[playerId] = position;
-  }
-
-  @override
-  Future<Duration> getPosition(int playerId) async =>
-      positions[playerId] ?? Duration.zero;
 }

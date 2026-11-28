@@ -160,6 +160,11 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
   final _playback = ValueNotifier(const VideoStreamPlaybackState(
     VideoStreamPlaybackStatus.loading,
   ));
+  // The default action disappears while the replacement is loading. Keep its
+  // place in traversal unless the user moves focus to another control.
+  final _recoveryFocus = FocusNode();
+  final _actionFocus = FocusNode();
+
   late final ControllerPool _pool;
   VideoPlayerController? _controller;
   Completer<VideoStreamRetryResult>? _retry;
@@ -209,6 +214,25 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
     return attempt.future;
   }
 
+  Future<void> _retryFromDefaultButton() async {
+    final keepFocus = _actionFocus.hasPrimaryFocus;
+    if (keepFocus) _recoveryFocus.requestFocus();
+
+    final attempt = retry();
+    final generation = _generation;
+    await attempt;
+    if (!keepFocus || !_isCurrent(generation)) return;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_isCurrent(generation) &&
+          _recoveryFocus.hasPrimaryFocus &&
+          _actionFocus.parent != null) {
+        _actionFocus.requestFocus();
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
   /// Requests playback for this player. Observe [playback] for the outcome.
   ///
   /// Set [userInitiated] when calling directly from a user gesture.
@@ -228,13 +252,7 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
     if (widget.priorityIndex case final index?) {
       VideoStream.instance.preloadManager.notifyActive(index);
     }
-    global.setActivePlayer(
-      controller,
-      widget.url,
-      owner: this,
-      play: play,
-      pause: pause,
-    );
+    global.setActivePlayer(controller, widget.url, owner: this);
 
     try {
       // Issue the request in the gesture handler, without a timer or frame wait.
@@ -307,6 +325,7 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
     // Defer play/pause to after the build phase to avoid updating listeners
     // during build.
     if (oldWidget.autoPlay != widget.autoPlay) {
+      if (widget.autoPlay && !_effectiveAutoPlay) _showManualControls = true;
       final generation = _generation;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!_isCurrent(generation)) return;
@@ -342,6 +361,8 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
       }
 
       _controller = controller;
+      VideoStream.controller
+          .attachPlayer(controller, owner: this, play: play, pause: pause);
       _lastPosition = controller.value.position;
       controller.addListener(_onPlayerUpdate);
       await controller.setLooping(widget.looping);
@@ -427,8 +448,8 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
     _controller = null;
     _playPending = false;
     _isBuffering = false;
-    VideoStream.controller.clearActivePlayer(this);
     if (controller != null) {
+      VideoStream.controller.clearActivePlayer(this, controller);
       controller.removeListener(_onPlayerUpdate);
       _pool.release(controller);
     }
@@ -446,12 +467,21 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
     _cancelRetry();
     VideoStream.instance.preloadManager.unregister(widget.url);
     _releaseController();
+    _actionFocus.dispose();
+    _recoveryFocus.dispose();
     _playback.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => Focus(
+        focusNode: _recoveryFocus,
+        skipTraversal: true,
+        includeSemantics: false,
+        child: _buildContent(context),
+      );
+
+  Widget _buildContent(BuildContext context) {
     final error = _loadingNewSource ? null : _playback.value.error;
     if (error != null) {
       return widget.retryErrorBuilder?.call(context, error, retry) ??
@@ -464,7 +494,10 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
                   const Icon(Icons.error, color: Colors.red),
                   Semantics(liveRegion: true, child: Text('Error: $error')),
                   TextButton(
-                      onPressed: retry, child: const Text('Retry video')),
+                    focusNode: _actionFocus,
+                    onPressed: _retryFromDefaultButton,
+                    child: const Text('Retry video'),
+                  ),
                 ],
               ),
             ),
@@ -475,8 +508,17 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
     if (controller == null ||
         _status == VideoStreamPlaybackStatus.loading ||
         _status == VideoStreamPlaybackStatus.recovering) {
-      return widget.placeholder ??
-          const Center(child: CircularProgressIndicator());
+      if (widget.placeholder case final placeholder?) return placeholder;
+      if (_status == VideoStreamPlaybackStatus.recovering) {
+        return Center(
+          child: Semantics(
+            liveRegion: true,
+            child: const CircularProgressIndicator(
+                semanticsLabel: 'Retrying video'),
+          ),
+        );
+      }
+      return const Center(child: CircularProgressIndicator());
     }
 
     final videoWidget = ClipRect(
@@ -491,22 +533,29 @@ class VideoStreamPlayerState extends State<VideoStreamPlayer> {
       ),
     );
 
-    if (!widget.showPlaybackControls || !_showManualControls) {
-      return videoWidget;
-    }
-
+    final showControls = widget.showPlaybackControls && _showManualControls;
     final playing = _status == VideoStreamPlaybackStatus.playing;
+    final announceReady = showControls && _waitForManualPlay && !playing;
     return Stack(
-      fit: StackFit.expand,
+      fit: StackFit.passthrough,
       children: [
-        videoWidget,
-        Align(
-          alignment: playing ? Alignment.bottomCenter : Alignment.center,
-          child: FilledButton(
-            onPressed: playing ? pause : () => play(userInitiated: true),
-            child: Text(playing ? 'Pause video' : 'Play video'),
-          ),
+        Semantics(
+          container: announceReady,
+          liveRegion: announceReady,
+          label: announceReady ? 'Video ready to play' : null,
+          child: videoWidget,
         ),
+        if (showControls)
+          Positioned.fill(
+            child: Align(
+              alignment: playing ? Alignment.bottomCenter : Alignment.center,
+              child: FilledButton(
+                focusNode: _actionFocus,
+                onPressed: playing ? pause : () => play(userInitiated: true),
+                child: Text(playing ? 'Pause video' : 'Play video'),
+              ),
+            ),
+          ),
       ],
     );
   }
