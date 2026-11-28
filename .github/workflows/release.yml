@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    if: github.event.deleted != true && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.metadata.outputs.tag }}
+      notes: ${{ steps.metadata.outputs.notes }}
+      candidate: ${{ steps.metadata.outputs.candidate }}
+      published: ${{ steps.registry.outputs.published }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check version and changelog
+        id: metadata
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: bash .github/scripts/release-metadata.sh
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+      - run: dart pub get --no-example
+      - run: flutter analyze --no-pub --no-fatal-infos lib test
+      - run: flutter test --no-pub
+      - run: flutter test --no-pub --platform chrome test/player_promotion_web_test.dart
+      - run: dart pub publish --dry-run
+      - name: Check whether pub.dev already serves this version
+        id: registry
+        if: steps.metadata.outputs.candidate == 'true' || github.ref_type == 'tag'
+        env:
+          VERSION: ${{ steps.metadata.outputs.version }}
+        run: |
+          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "https://pub.dev/api/packages/flutter_video_stream/versions/$VERSION")
+          case "$status" in
+            200) echo 'published=true' >> "$GITHUB_OUTPUT" ;;
+            404) echo 'published=false' >> "$GITHUB_OUTPUT" ;;
+            *) echo "pub.dev returned HTTP $status" >&2; exit 1 ;;
+          esac
+
+  tag:
+    needs: check
+    if: >-
+      github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.check.outputs.candidate == 'true' && needs.check.outputs.published == 'false'
+    runs-on: ubuntu-latest
+    environment: release-tag
+    steps:
+      # A push with GITHUB_TOKEN would not start the tag-triggered publish job.
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app.outputs.token }}
+      - name: Push the version tag
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+        run: git push origin "$GITHUB_SHA:refs/tags/$TAG"
+
+  publish:
+    needs: check
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.check.outputs.published == 'false'
+    permissions:
+      contents: read
+      id-token: write
+    uses: dart-lang/setup-dart/.github/workflows/publish.yml@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+    with:
+      use-flutter: true
+
+  github-release:
+    needs: [check, publish]
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' && needs.check.result == 'success' &&
+      (needs.publish.result == 'success' || needs.check.outputs.published == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.check.outputs.tag }}
+      NOTES: ${{ needs.check.outputs.notes }}
+    steps:
+      - name: Create the GitHub Release from the changelog
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then exit 0; fi
+          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
