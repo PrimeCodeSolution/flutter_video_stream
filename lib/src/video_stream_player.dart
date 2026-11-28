@@ -1,8 +1,36 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 import 'package:flutter/foundation.dart'; // for kIsWeb
+import 'pool/controller_pool.dart';
 import 'video_stream.dart';
 import 'controller/video_stream_controller.dart';
+
+/// The observable state of one [VideoStreamPlayer].
+enum VideoStreamPlaybackStatus { loading, recovering, ready, playing, failed }
+
+class VideoStreamPlaybackState {
+  const VideoStreamPlaybackState(this.status, {this.error});
+
+  final VideoStreamPlaybackStatus status;
+  final Object? error;
+}
+
+/// The outcome of reloading a failed player.
+enum VideoStreamRetryResult {
+  /// The replacement is initialized. Call play to begin playback.
+  ready,
+
+  /// The replacement failed. The player's state contains the new error.
+  failed,
+
+  /// The source changed or the widget was disposed during recovery.
+  superseded,
+
+  /// The player is not currently failed.
+  unavailable,
+}
 
 /// A widget that displays a video player with automatic caching and pooling.
 ///
@@ -71,6 +99,20 @@ class VideoStreamPlayer extends StatefulWidget {
   /// Builder for custom error display.
   final Widget Function(BuildContext, Object)? errorBuilder;
 
+  /// Builder for custom error display with a player-scoped recovery action.
+  ///
+  /// Takes precedence over [errorBuilder] when both are supplied.
+  final Widget Function(
+    BuildContext context,
+    Object error,
+    Future<VideoStreamRetryResult> Function() retry,
+  )? retryErrorBuilder;
+
+  /// Whether to show the built-in playback overlay when manual Play is needed.
+  ///
+  /// Set this to false when providing Play and Pause in your own controls.
+  final bool showPlaybackControls;
+
   /// Called when the video controller is initialized and ready.
   final void Function(VideoPlayerController)? onInitialized;
 
@@ -100,6 +142,8 @@ class VideoStreamPlayer extends StatefulWidget {
     this.fit = BoxFit.contain,
     this.placeholder,
     this.errorBuilder,
+    this.retryErrorBuilder,
+    this.showPlaybackControls = true,
     this.onInitialized,
     this.onBuffering,
     this.onProgress,
@@ -108,284 +152,375 @@ class VideoStreamPlayer extends StatefulWidget {
   });
 
   @override
-  State<VideoStreamPlayer> createState() => _VideoStreamPlayerState();
+  VideoStreamPlayerState createState() => VideoStreamPlayerState();
 }
 
-class _VideoStreamPlayerState extends State<VideoStreamPlayer> {
-  VideoPlayerController? _controller;
-  bool _isInitialized = false;
-  bool _isBuffering = false;
-  Object? _error;
+/// Controls a single mounted [VideoStreamPlayer] via a [GlobalKey].
+class VideoStreamPlayerState extends State<VideoStreamPlayer> {
+  final _playback = ValueNotifier(const VideoStreamPlaybackState(
+    VideoStreamPlaybackStatus.loading,
+  ));
+  // The default action disappears while the replacement is loading. Keep its
+  // place in traversal unless the user moves focus to another control.
+  final _recoveryFocus = FocusNode();
+  final _actionFocus = FocusNode();
 
-  /// Guard to prevent concurrent initialization
-  bool _isInitializing = false;
-  String? _initializingUrl;
+  late final ControllerPool _pool;
+  VideoPlayerController? _controller;
+  Completer<VideoStreamRetryResult>? _retry;
+  int _generation = 0;
+  bool _isBuffering = false;
+  bool _playPending = false;
+  bool _showManualControls = false;
+  bool _waitForManualPlay = false;
+  bool _loadingNewSource = false;
+  Duration _lastPosition = Duration.zero;
+  double? _lastVolume;
+
+  /// Observe loading, recovery, playback readiness, and failure for this player.
+  ValueListenable<VideoStreamPlaybackState> get playback => _playback;
+
+  VideoStreamPlaybackStatus get _status => _playback.value.status;
 
   /// On web, autoplay only works after user has interacted with video.
   /// First video needs manual play, subsequent videos can autoplay.
-  bool get _effectiveAutoPlay {
-    if (!kIsWeb) return widget.autoPlay;
-    // On web: autoplay works after first user interaction
-    return widget.autoPlay &&
-        VideoStreamController.instance.webUserHasInteracted;
+  bool get _effectiveAutoPlay =>
+      widget.autoPlay &&
+      (!kIsWeb || VideoStreamController.instance.webUserHasInteracted);
+
+  /// Reloads a failed video without requesting playback.
+  ///
+  /// Calls during recovery share one future. A successful retry returns
+  /// [VideoStreamRetryResult.ready]. Call [play] from a fresh user gesture
+  /// if the browser requires one.
+  Future<VideoStreamRetryResult> retry() {
+    final pending = _retry;
+    if (pending != null) return pending.future;
+    if (!mounted ||
+        _loadingNewSource ||
+        _status != VideoStreamPlaybackStatus.failed) {
+      return Future.value(VideoStreamRetryResult.unavailable);
+    }
+
+    final attempt = _retry = Completer<VideoStreamRetryResult>();
+    final generation = ++_generation;
+    _showManualControls = true;
+    _waitForManualPlay = true;
+    unawaited(_load(generation, recovery: true).then((result) {
+      if (!identical(_retry, attempt)) return;
+      _retry = null;
+      attempt.complete(result);
+    }));
+    return attempt.future;
   }
 
-  /// Whether this video needs a play button (web first video only)
-  bool get _needsPlayButton =>
-      kIsWeb &&
-      widget.autoPlay &&
-      !VideoStreamController.instance.webUserHasInteracted &&
-      _isInitialized;
+  Future<void> _retryFromDefaultButton() async {
+    final keepFocus = _actionFocus.hasPrimaryFocus;
+    if (keepFocus) _recoveryFocus.requestFocus();
 
-  /// Play the video and mark user interaction for web autoplay policy
-  Future<void> _playWithInteraction() async {
-    if (_controller == null) return;
+    final attempt = retry();
+    final generation = _generation;
+    await attempt;
+    if (!keepFocus || !_isCurrent(generation)) return;
 
-    // Mark interaction FIRST - this is the user gesture that unlocks autoplay
-    VideoStreamController.instance.markWebUserInteracted();
-    VideoStreamController.instance.setActiveController(_controller, widget.url);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_isCurrent(generation) &&
+          _recoveryFocus.hasPrimaryFocus &&
+          _actionFocus.parent != null) {
+        _actionFocus.requestFocus();
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
 
-    // Hide the play button immediately
-    setState(() {});
+  /// Requests playback for this player. Observe [playback] for the outcome.
+  ///
+  /// Set [userInitiated] when calling directly from a user gesture.
+  Future<void> play({bool userInitiated = false}) async {
+    final controller = _controller;
+    if (controller == null ||
+        _status != VideoStreamPlaybackStatus.ready ||
+        _playPending) {
+      return;
+    }
 
-    // Small delay to let the UI update before play
-    await Future.delayed(const Duration(milliseconds: 50));
-
-    if (!mounted || _controller == null) return;
+    final generation = _generation;
+    _playPending = true;
+    _waitForManualPlay = false;
+    final global = VideoStreamController.instance;
+    if (userInitiated && kIsWeb) global.markWebUserInteracted();
+    if (widget.priorityIndex case final index?) {
+      VideoStream.instance.preloadManager.notifyActive(index);
+    }
+    global.setActivePlayer(controller, widget.url, owner: this);
 
     try {
-      await _controller!.play();
-    } catch (e) {
-      debugPrint('Play failed after interaction: $e');
+      // Issue the request in the gesture handler, without a timer or frame wait.
+      await controller.play();
+    } catch (error) {
+      if (_ownsController(generation, controller)) _fail(error);
+    } finally {
+      if (_ownsController(generation, controller)) _playPending = false;
+    }
+  }
+
+  /// Pauses playback for this player.
+  Future<void> pause() async {
+    final controller = _controller;
+    if (controller == null) return;
+    final generation = _generation;
+    try {
+      await controller.pause();
+    } catch (error) {
+      if (_ownsController(generation, controller)) _fail(error);
     }
   }
 
   @override
   void initState() {
     super.initState();
-    // Register this video with the manager
+    _pool = VideoStream.instance.controllerPool;
+    // Register this video with the manager.
     VideoStream.instance.preloadManager
         .register(widget.url, widget.priorityIndex);
-
-    // If we start as autoPlay, we are the active video (not on web)
     if (_effectiveAutoPlay && widget.priorityIndex != null) {
       VideoStream.instance.preloadManager.notifyActive(widget.priorityIndex!);
     }
 
-    // Active videos initialize immediately, others are deferred to avoid
-    // blocking the main thread with multiple simultaneous initializations
+    final generation = ++_generation;
+    // Defer non-active video initialization to spread out feed loading.
     if (widget.autoPlay) {
-      _initializePlayer();
+      unawaited(_load(generation));
     } else {
-      // Defer non-active video initialization with staggered delay
-      // based on distance from active position to spread out the load
       final delay = Duration(milliseconds: 100 * (widget.priorityIndex ?? 1));
-      Future.delayed(delay, () {
-        if (mounted) {
-          _initializePlayer();
-        }
-      });
+      unawaited(Future<void>.delayed(delay, () => _load(generation)));
     }
   }
 
   @override
   void didUpdateWidget(VideoStreamPlayer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.url != widget.url) {
-      _disposeController();
-      _initializePlayer();
-    } else {
-      // Handle autoPlay toggle (e.g. scrolling in feed)
-      // Note: On web, autoplay is disabled so this only affects pause
-      if (oldWidget.autoPlay != widget.autoPlay) {
-        // Defer play/pause to after the build phase to avoid setState during build
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted) return;
-          if (_effectiveAutoPlay) {
-            // Changed to true -> Play (mobile only, never happens on web)
-            // Notify manager we are now active
-            if (widget.priorityIndex != null) {
-              VideoStream.instance.preloadManager
-                  .notifyActive(widget.priorityIndex!);
-            }
-
-            // Notify global controller this is now the active video
-            VideoStreamController.instance
-                .setActiveController(_controller, widget.url);
-
-            _controller?.play();
-          } else if (!widget.autoPlay) {
-            // Changed to false -> Pause (works on all platforms)
-            _controller?.pause();
-          }
-        });
-      }
-
-      // Update registration if index changes
-      if (oldWidget.priorityIndex != widget.priorityIndex) {
-        VideoStream.instance.preloadManager
-            .register(widget.url, widget.priorityIndex);
-      }
+    final manager = VideoStream.instance.preloadManager;
+    if (oldWidget.url != widget.url ||
+        !mapEquals(oldWidget.headers, widget.headers)) {
+      final generation = ++_generation;
+      _loadingNewSource = true;
+      _cancelRetry();
+      _releaseController();
+      _lastVolume = null;
+      _waitForManualPlay = false;
+      _showManualControls = false;
+      if (oldWidget.url != widget.url) manager.unregister(oldWidget.url);
+      manager.register(widget.url, widget.priorityIndex);
+      // Observable state can also have listeners above this widget in the tree.
+      scheduleMicrotask(() => unawaited(_load(generation)));
+      return;
     }
-  }
 
-  Future<void> _initializePlayer() async {
-    final url = widget.url;
+    if (oldWidget.priorityIndex != widget.priorityIndex) {
+      manager.unregister(widget.url);
+      manager.register(widget.url, widget.priorityIndex);
+    }
 
-    // Guard against concurrent initialization for the same URL
-    if (_isInitializing && _initializingUrl == url) return;
-
-    _isInitializing = true;
-    _initializingUrl = url;
-
-    try {
-      // Reset state
-      setState(() {
-        _isInitialized = false;
-        _error = null;
+    // Defer play/pause to after the build phase to avoid updating listeners
+    // during build.
+    if (oldWidget.autoPlay != widget.autoPlay) {
+      if (widget.autoPlay && !_effectiveAutoPlay) _showManualControls = true;
+      final generation = _generation;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_isCurrent(generation)) return;
+        if (_effectiveAutoPlay && !_waitForManualPlay) {
+          unawaited(play());
+        } else if (!widget.autoPlay) {
+          unawaited(pause());
+        }
       });
-
-      _controller = await VideoStream.instance.controllerPool.acquire(
-        url,
-        headers: widget.headers,
-      );
-
-      // Check if URL changed during async operation
-      if (!mounted || widget.url != url) {
-        // URL changed, release this controller and let the new one take over
-        VideoStream.instance.controllerPool.release(url);
-        return;
-      }
-
-      _controller!.addListener(_onPlayerUpdate);
-
-      if (_controller!.value.isInitialized) {
-        await _onInitialized();
-      } else {
-        // Should be initialized by acquire, but just in case
-        await _controller!.initialize();
-        await _onInitialized();
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() => _error = e);
-      }
-    } finally {
-      if (_initializingUrl == url) {
-        _isInitializing = false;
-      }
     }
   }
 
-  Future<void> _onInitialized() async {
-    if (!mounted || _controller == null) return;
+  bool _isCurrent(int generation) => mounted && generation == _generation;
+
+  bool _ownsController(int generation, VideoPlayerController controller) =>
+      _isCurrent(generation) && identical(_controller, controller);
+
+  Future<VideoStreamRetryResult> _load(int generation,
+      {bool recovery = false}) async {
+    if (!_isCurrent(generation)) return VideoStreamRetryResult.superseded;
+    final url = widget.url;
+    final headers = widget.headers;
+    _loadingNewSource = false;
+    _setPlayback(recovery
+        ? VideoStreamPlaybackStatus.recovering
+        : VideoStreamPlaybackStatus.loading);
 
     try {
-      if (widget.looping) {
-        await _controller!.setLooping(true);
+      final controller = await _pool.acquire(url, headers: headers);
+      if (!_isCurrent(generation)) {
+        _pool.release(controller);
+        return VideoStreamRetryResult.superseded;
       }
 
-      // Set volume based on muted setting
-      if (widget.muted) {
-        await _controller!.setVolume(0);
-      } else {
-        await _controller!.setVolume(1.0);
+      _controller = controller;
+      VideoStream.controller
+          .attachPlayer(controller, owner: this, play: play, pause: pause);
+      _lastPosition = controller.value.position;
+      controller.addListener(_onPlayerUpdate);
+      await controller.setLooping(widget.looping);
+      if (_ownsController(generation, controller)) {
+        await controller.setVolume(_lastVolume ??
+            (widget.muted || VideoStream.controller.isMuted ? 0.0 : 1.0));
+      }
+      if (!_isCurrent(generation)) return VideoStreamRetryResult.superseded;
+      if (!identical(_controller, controller)) {
+        return VideoStreamRetryResult.failed;
       }
 
-      // Autoplay is completely disabled on web - users must tap to play
-      if (_effectiveAutoPlay) {
-        // Notify global controller this is now the active video
-        VideoStreamController.instance
-            .setActiveController(_controller, widget.url);
-
-        await _controller!.play();
-      }
-
-      if (mounted) {
-        setState(() => _isInitialized = true);
-        widget.onInitialized?.call(_controller!);
-      }
-    } catch (e) {
-      debugPrint('VideoStreamPlayer: Error in _onInitialized: $e');
-      if (mounted) {
-        setState(() => _error = e);
-      }
+      _showManualControls |= kIsWeb && widget.autoPlay && !_effectiveAutoPlay;
+      _setPlayback(VideoStreamPlaybackStatus.ready);
+      if (_effectiveAutoPlay && !_waitForManualPlay) unawaited(play());
+      widget.onInitialized?.call(controller);
+      return VideoStreamRetryResult.ready;
+    } catch (error) {
+      if (!_isCurrent(generation)) return VideoStreamRetryResult.superseded;
+      if (_status != VideoStreamPlaybackStatus.failed) _fail(error);
+      return VideoStreamRetryResult.failed;
     }
+  }
+
+  void _setPlayback(VideoStreamPlaybackStatus status, {Object? error}) {
+    if (_status == status && _playback.value.error == error) return;
+    setState(
+        () => _playback.value = VideoStreamPlaybackState(status, error: error));
+    VideoStream.controller.updateActivePlayer(this,
+        isPlaying: status == VideoStreamPlaybackStatus.playing);
   }
 
   void _onPlayerUpdate() {
-    if (_controller == null || !mounted) return;
+    final controller = _controller;
+    if (controller == null || !mounted) return;
 
-    final value = _controller!.value;
-
-    // Buffering state
-    final isBuffering = value.isBuffering;
-    if (isBuffering != _isBuffering) {
-      _isBuffering = isBuffering;
-      widget.onBuffering?.call(isBuffering);
-    }
-
-    // Progress
-    widget.onProgress?.call(value.position, value.duration);
-
-    // Completion
-    if (value.position >= value.duration && value.duration > Duration.zero) {
-      // If looping is handled by controller, we might just get a loop event essentially?
-      // But if not looping, this fires one time.
-      // If looping, position resets.
-      // We can just rely on value.isCompleted only if not looping?
-      // VideoPlayerController doesn't have isCompleted easily exposed for looping videos continuously firing.
-      // But let's fire onCompleted when we hit end.
-      if (!value.isPlaying && !value.isLooping) {
-        widget.onCompleted?.call();
-      }
-    }
-
-    // Error
+    final value = controller.value;
     if (value.hasError) {
-      setState(() => _error = value.errorDescription);
+      _fail(value.errorDescription!);
+      return;
+    }
+    if (_status != VideoStreamPlaybackStatus.ready &&
+        _status != VideoStreamPlaybackStatus.playing) {
+      return;
+    }
+
+    // VideoPlayerController.play() sets isPlaying optimistically. Use playback
+    // progress as confirmation before offering Pause.
+    final advancing = value.position > _lastPosition;
+    _lastPosition = value.position;
+    _lastVolume = value.volume;
+    final playing = value.isPlaying &&
+        (advancing || _status == VideoStreamPlaybackStatus.playing);
+    _setPlayback(playing
+        ? VideoStreamPlaybackStatus.playing
+        : VideoStreamPlaybackStatus.ready);
+
+    // Buffering state.
+    if (value.isBuffering != _isBuffering) {
+      _isBuffering = value.isBuffering;
+      widget.onBuffering?.call(value.isBuffering);
+    }
+
+    // Progress and completion.
+    widget.onProgress?.call(value.position, value.duration);
+    if (value.position >= value.duration &&
+        value.duration > Duration.zero &&
+        !value.isPlaying &&
+        !value.isLooping) {
+      widget.onCompleted?.call();
     }
   }
 
-  void _disposeController() {
-    if (_controller != null) {
-      _controller!.removeListener(_onPlayerUpdate);
-      VideoStream.instance.controllerPool.release(widget.url);
-      _controller = null;
+  void _fail(Object error) {
+    final controller = _controller;
+    if (controller != null) _pool.retire(controller);
+    _releaseController();
+    _setPlayback(VideoStreamPlaybackStatus.failed, error: error);
+  }
+
+  void _releaseController() {
+    final controller = _controller;
+    _controller = null;
+    _playPending = false;
+    _isBuffering = false;
+    if (controller != null) {
+      VideoStream.controller.clearActivePlayer(this, controller);
+      controller.removeListener(_onPlayerUpdate);
+      _pool.release(controller);
     }
+  }
+
+  void _cancelRetry() {
+    final attempt = _retry;
+    _retry = null;
+    attempt?.complete(VideoStreamRetryResult.superseded);
   }
 
   @override
   void dispose() {
-    // Clear active controller if this was the active video
-    if (VideoStreamController.instance.activeUrl == widget.url) {
-      VideoStreamController.instance.setActiveController(null, null);
-    }
-
+    _generation++;
+    _cancelRetry();
     VideoStream.instance.preloadManager.unregister(widget.url);
-    _disposeController();
+    _releaseController();
+    _actionFocus.dispose();
+    _recoveryFocus.dispose();
+    _playback.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) {
-    if (_error != null) {
-      return widget.errorBuilder?.call(context, _error!) ??
+  Widget build(BuildContext context) => Focus(
+        focusNode: _recoveryFocus,
+        skipTraversal: true,
+        includeSemantics: false,
+        child: _buildContent(context),
+      );
+
+  Widget _buildContent(BuildContext context) {
+    final error = _loadingNewSource ? null : _playback.value.error;
+    if (error != null) {
+      return widget.retryErrorBuilder?.call(context, error, retry) ??
+          widget.errorBuilder?.call(context, error) ??
           Center(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.error, color: Colors.red),
-                Text('Error: $_error',
-                    style: const TextStyle(color: Colors.white)),
-              ],
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.error, color: Colors.red),
+                  Semantics(
+                      liveRegion: true,
+                      child: const Text("Couldn't load the video")),
+                  TextButton(
+                    focusNode: _actionFocus,
+                    onPressed: _retryFromDefaultButton,
+                    child: const Text('Retry video'),
+                  ),
+                ],
+              ),
             ),
           );
     }
 
-    if (!_isInitialized || _controller == null) {
-      return widget.placeholder ??
-          const Center(child: CircularProgressIndicator());
+    final controller = _controller;
+    if (controller == null ||
+        _status == VideoStreamPlaybackStatus.loading ||
+        _status == VideoStreamPlaybackStatus.recovering) {
+      if (widget.placeholder case final placeholder?) return placeholder;
+      if (_status == VideoStreamPlaybackStatus.recovering) {
+        return Center(
+          child: Semantics(
+            liveRegion: true,
+            child: const CircularProgressIndicator(
+                semanticsLabel: 'Retrying video'),
+          ),
+        );
+      }
+      return const Center(child: CircularProgressIndicator());
     }
 
     final videoWidget = ClipRect(
@@ -393,46 +528,37 @@ class _VideoStreamPlayerState extends State<VideoStreamPlayer> {
         fit: widget.fit,
         clipBehavior: Clip.hardEdge,
         child: SizedBox(
-          width: _controller!.value.size.width,
-          height: _controller!.value.size.height,
-          child: VideoPlayer(_controller!),
+          width: controller.value.size.width,
+          height: controller.value.size.height,
+          child: VideoPlayer(controller),
         ),
       ),
     );
 
-    // On web, show play button overlay for first video before user interaction
-    if (_needsPlayButton) {
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          videoWidget,
-          // Play button overlay
+    final showControls = widget.showPlaybackControls && _showManualControls;
+    final playing = _status == VideoStreamPlaybackStatus.playing;
+    final announceReady = showControls && _waitForManualPlay && !playing;
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        Semantics(
+          container: announceReady,
+          liveRegion: announceReady,
+          label: announceReady ? 'Video ready to play' : null,
+          child: videoWidget,
+        ),
+        if (showControls)
           Positioned.fill(
-            child: GestureDetector(
-              onTap: _playWithInteraction,
-              child: Container(
-                color: Colors.black38,
-                child: Center(
-                  child: Container(
-                    padding: const EdgeInsets.all(24),
-                    decoration: const BoxDecoration(
-                      color: Colors.black54,
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(
-                      Icons.play_arrow,
-                      size: 64,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
+            child: Align(
+              alignment: playing ? Alignment.bottomCenter : Alignment.center,
+              child: FilledButton(
+                focusNode: _actionFocus,
+                onPressed: playing ? pause : () => play(userInitiated: true),
+                child: Text(playing ? 'Pause video' : 'Play video'),
               ),
             ),
           ),
-        ],
-      );
-    }
-
-    return videoWidget;
+      ],
+    );
   }
 }

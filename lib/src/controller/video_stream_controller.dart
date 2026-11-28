@@ -10,6 +10,11 @@ class VideoStreamController extends ChangeNotifier {
 
   VideoPlayerController? _activeController;
   String? _activeUrl;
+  Object? _activeOwner;
+  // Legacy callers can activate any controller previously passed to onInitialized.
+  final _mountedPlayers = Map<VideoPlayerController,
+      ({Object owner, VoidCallback play, VoidCallback pause})>.identity();
+  bool _activeIsPlaying = false;
 
   // State
   bool _isPaused = false;
@@ -20,7 +25,9 @@ class VideoStreamController extends ChangeNotifier {
   bool _webUserHasInteracted = false;
 
   // Getters
-  bool get isPaused => _isPaused;
+  bool get isPaused =>
+      _activeController == null ||
+      (_activeOwner == null ? _isPaused : !_activeIsPlaying);
   bool get isMuted => _isMuted;
 
   /// Whether the user has interacted with video on web.
@@ -37,9 +44,10 @@ class VideoStreamController extends ChangeNotifier {
   bool get hasActiveVideo => _activeController != null;
   String? get activeUrl => _activeUrl;
 
-  /// Called internally by VideoStreamPlayer when it becomes active.
-  /// This is package-private - not intended for external use.
+  /// Registers a controller for global playback and volume commands.
+  /// Pass null for both arguments to clear the current registration.
   void setActiveController(VideoPlayerController? controller, String? url) {
+    _activeOwner = null;
     _activeController = controller;
     _activeUrl = url;
 
@@ -51,29 +59,83 @@ class VideoStreamController extends ChangeNotifier {
       }
     }
 
-    // Defer notification to avoid calling during build phase
+    _notifyAfterFrame();
+  }
+
+  /// Routes global commands for a mounted controller through its player.
+  @internal
+  void attachPlayer(
+    VideoPlayerController controller, {
+    required Object owner,
+    required VoidCallback play,
+    required VoidCallback pause,
+  }) {
+    _mountedPlayers[controller] = (owner: owner, play: play, pause: pause);
+  }
+
+  @internal
+  void setActivePlayer(VideoPlayerController controller, String url,
+      {required Object owner}) {
+    _activeController = controller;
+    _activeUrl = url;
+    _activeOwner = owner;
+    _activeIsPlaying = false;
+    if (_isMuted) controller.setVolume(0);
+    _notifyAfterFrame();
+  }
+
+  @internal
+  void updateActivePlayer(Object owner, {required bool isPlaying}) {
+    if (!identical(_activeOwner, owner) || _activeIsPlaying == isPlaying) {
+      return;
+    }
+    _activeIsPlaying = isPlaying;
+    _notifyAfterFrame();
+  }
+
+  @internal
+  void clearActivePlayer(Object owner, VideoPlayerController controller) {
+    if (!identical(_mountedPlayers[controller]?.owner, owner)) return;
+    _mountedPlayers.remove(controller);
+    if (identical(_activeController, controller) &&
+        (_activeOwner == null || identical(_activeOwner, owner))) {
+      setActiveController(null, null);
+    }
+  }
+
+  void _notifyAfterFrame() {
+    // Defer notification to avoid calling during build phase.
     SchedulerBinding.instance.addPostFrameCallback((_) {
       notifyListeners();
     });
+    SchedulerBinding.instance.ensureVisualUpdate();
   }
 
   /// Pause the currently active video.
   void pause() {
     _isPaused = true;
-    _activeController?.pause();
+    final controller = _activeController;
+    if (controller != null) {
+      final pause = _mountedPlayers[controller]?.pause ?? controller.pause;
+      pause();
+    }
     notifyListeners();
   }
 
   /// Resume playback of the currently active video.
   void play() {
     _isPaused = false;
-    _activeController?.play();
+    final controller = _activeController;
+    if (controller != null) {
+      final play = _mountedPlayers[controller]?.play ?? controller.play;
+      play();
+    }
     notifyListeners();
   }
 
   /// Toggle between play and pause.
   void togglePlayPause() {
-    if (_isPaused) {
+    if (isPaused) {
       play();
     } else {
       pause();
@@ -107,6 +169,8 @@ class VideoStreamController extends ChangeNotifier {
   void reset() {
     _activeController = null;
     _activeUrl = null;
+    _activeOwner = null;
+    _activeIsPlaying = false;
     _isPaused = false;
     _isMuted = false;
     // Note: _webUserHasInteracted is NOT reset here - it persists for the session

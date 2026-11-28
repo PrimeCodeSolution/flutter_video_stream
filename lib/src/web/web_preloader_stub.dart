@@ -13,7 +13,9 @@ class WebPreloader {
   void notifyActive(int index, Map<String, int> registeredUrls) {}
 
   /// No-op on mobile
-  VideoPlayerController? getWarmedController(String url) => null;
+  VideoPlayerController? getWarmedController(String url,
+          {Map<String, String>? headers}) =>
+      null;
 
   /// No-op on mobile
   void dispose() {}
