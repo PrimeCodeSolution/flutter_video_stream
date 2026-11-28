@@ -15,8 +15,8 @@ class VideoStreamConfig {
   /// Maximum number of concurrent video controllers in the pool
   final int poolSize;
 
-  /// Pause the previously playing card once another VideoStreamPlayer starts
-  /// advancing. Other cards can still initialize, preload, and recover.
+  /// When a player first advances, pause all other mounted players that are
+  /// playing or starting playback. Idle players can still preload and recover.
   final bool singlePlayerMode;
 
   /// Logging level

@@ -307,8 +307,10 @@ void main() {
       expect(rawA.value.isPlaying, isFalse);
       expect(rawB.value.isPlaying, isTrue);
 
+      platform.paused.clear();
       platform.positions[bId] = const Duration(milliseconds: 200);
       await tester.pump(const Duration(milliseconds: 200));
+      expect(platform.paused, isEmpty);
       expect(global.activeUrl, nextUrl);
       expect(rawB.value.volume, 0);
       global.pause();
@@ -360,6 +362,106 @@ void main() {
       expect(rawA.value.isPlaying, isTrue);
       expect(rawB.value.isPlaying, isFalse);
       await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+        'overlapping starts pause every competitor and preserve preloading',
+        (tester) async {
+      const names = [
+        'first',
+        'overlap',
+        'interrupted',
+        'winner',
+        'idle',
+        'loading'
+      ];
+      final controllers = <String, VideoPlayerController>{};
+      final keys = {
+        for (final name in names) name: GlobalKey<VideoStreamPlayerState>()
+      };
+      String url(String name) => 'https://example.com/$name.mp4';
+      int id(String name) =>
+          platform.sources.indexWhere((source) => source.uri == url(name)) + 1;
+
+      platform.initializeAutomatically = false;
+      await tester.pumpWidget(MaterialApp(
+        home: Column(children: [
+          for (final name in names)
+            Expanded(
+                child: VideoStreamPlayer(
+              key: keys[name],
+              url: url(name),
+              autoPlay: false,
+              onInitialized: (controller) => controllers[name] = controller,
+            )),
+        ]),
+      ));
+      await _pumpUntil(tester, () => platform.sources.length == names.length);
+      for (final name in names.where((name) => name != 'loading')) {
+        platform.ready(id(name));
+      }
+      await _pumpUntil(tester, () => controllers.length == names.length - 1);
+
+      await keys['first']!.currentState!.play();
+      platform.positions[id('first')] = const Duration(milliseconds: 200);
+      await tester.pump(const Duration(milliseconds: 200));
+      await controllers['overlap']!.play();
+      await controllers['interrupted']!.play();
+      platform.events[id('interrupted')]!.add(VideoEvent(
+          eventType: VideoEventType.isPlayingStateUpdate, isPlaying: false));
+      await tester.pump();
+      expect(controllers['interrupted']!.value.isPlaying, isFalse);
+      await keys['winner']!.currentState!.play();
+      expect(global.activeUrl, url('first'));
+      expect(controllers['first']!.value.isPlaying, isTrue);
+      expect(controllers['overlap']!.value.isPlaying, isTrue);
+      platform.paused.clear();
+
+      platform.positions[id('winner')] = const Duration(milliseconds: 200);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(global.activeUrl, url('winner'));
+      expect(platform.paused,
+          unorderedEquals([id('first'), id('overlap'), id('interrupted')]));
+      expect(controllers['first']!.value.isPlaying, isFalse);
+      expect(controllers['overlap']!.value.isPlaying, isFalse);
+      expect(controllers['winner']!.value.isPlaying, isTrue);
+
+      // A late backend event on the unconfirmed player cannot reclaim playback.
+      for (final name in ['overlap', 'interrupted']) {
+        platform.events[id(name)]!.add(VideoEvent(
+            eventType: VideoEventType.isPlayingStateUpdate, isPlaying: true));
+      }
+      await tester.pump();
+      expect(controllers['overlap']!.value.isPlaying, isFalse);
+      expect(controllers['interrupted']!.value.isPlaying, isFalse);
+      expect(keys['idle']!.currentState!.playback.value.status,
+          VideoStreamPlaybackStatus.ready);
+      expect(keys['loading']!.currentState!.playback.value.status,
+          VideoStreamPlaybackStatus.loading);
+      platform.ready(id('loading'));
+      await _pumpUntil(tester, () => controllers.containsKey('loading'));
+      expect(controllers['loading']!.value.isPlaying, isFalse);
+      expect(global.activeUrl, url('winner'));
+      expect(platform.disposed, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    test('a controller with an interrupted Play cannot become a preload',
+        () async {
+      final pool = VideoStream.instance.controllerPool;
+      final interrupted = await pool.acquire(_url);
+      await interrupted.play();
+      platform.events[1]!.add(VideoEvent(
+          eventType: VideoEventType.isPlayingStateUpdate, isPlaying: false));
+      await Future<void>.delayed(Duration.zero);
+      expect(interrupted.value.isPlaying, isFalse);
+
+      pool.release(interrupted);
+      final preload = await pool.acquire(_url);
+      expect(preload, isNot(same(interrupted)));
+      expect(preload.value.isPlaying, isFalse);
+      expect(platform.disposed, contains(1));
+      pool.release(preload);
     });
 
     testWidgets('hands off on progress while other cards load and retry',

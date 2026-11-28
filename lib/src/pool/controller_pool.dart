@@ -96,7 +96,11 @@ class ControllerPool {
       controller.value.isInitialized && !controller.value.hasError;
 
   bool _canReuse(VideoPlayerController controller) =>
-      _isHealthy(controller) && !controller.value.isPlaying;
+      _isHealthy(controller) &&
+      !controller.value.isPlaying &&
+      !(controller is FeedVideoController &&
+          controller.hasPlayRequest &&
+          VideoStream.instance.config.singlePlayerMode);
 
   /// Retires this controller, allowing its holder to release it normally.
   void retire(VideoPlayerController controller) {

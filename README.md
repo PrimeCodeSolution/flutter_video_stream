@@ -22,7 +22,7 @@ Add to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  flutter_video_stream: ^0.2.0
+  flutter_video_stream: ^0.2.1
 ```
 
 ## Quick Start
@@ -92,8 +92,7 @@ await VideoStream.initialize(
 
 ### Single-player feeds
 
-To have one card take over playback when it starts, enable single-player mode
-when initializing the package.
+Enable single-player mode when initializing the package.
 
 ```dart
 await VideoStream.initialize(
@@ -101,14 +100,14 @@ await VideoStream.initialize(
 );
 ```
 
-When another mounted player shows playback progress, the package pauses the
-previous player. Preloading and retrying a card can proceed while the current
-video plays. The paused card keeps its controller and position for resume.
-This also covers playback started through `onInitialized` and custom controls.
-If you select a card with `setActiveController`, the next global `play()`
-starts that card. Until it shows progress, `activeUrl`, Pause, and volume
-controls still target the current player. A card paused by a handoff can
-resume with a fresh `play()` call.
+When a `VideoStreamPlayer` first advances, it pauses every other mounted player
+that is playing or has a pending Play request. Idle players keep preloading.
+Paused players keep their position and can resume with a fresh `play()` call,
+including through the controller supplied to `onInitialized`.
+
+Selecting a player with `setActiveController` directs the next global `play()`
+to it. Until it advances, `activeUrl`, Pause, and volume controls stay with
+the current player.
 
 ### TikTok-Style Feed
 
@@ -367,7 +366,7 @@ Configuration options for the package.
 | `preloadCount` | 2 | Videos to preload ahead |
 | `preloadBytes` | 2MB | Bytes to preload per video |
 | `poolSize` | 3 | Max concurrent controllers |
-| `singlePlayerMode` | false | Pause the previous player when another video starts playing |
+| `singlePlayerMode` | false | Pause all other playing videos when a new player advances |
 | `useProxy` | false | Enable localhost proxy |
 | `precache` | true | Enable precaching |
 | `keepCache` | true | Persist cache between sessions |
